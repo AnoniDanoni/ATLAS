@@ -137,27 +137,30 @@ def gerar_temp_set(resultados, temp_folder=None):
     
     return (temp_file_path, command_file_path)
 
-def gerar_set(resultados, parent=None):
-    """Extrai caminhos de arquivos novos e desatualizados dos resultados
+def gerar_set(resultados, parent=None, filtro="todos"):
+    """Extrai caminhos de arquivos dos resultados conforme o filtro escolhido
     
     Args:
         resultados: dicionário de resultados da verificação
         parent: janela pai para o diálogo (opcional)
+        filtro: "todos", "novos" ou "desatualizados"
     
     Returns:
         Caminho do arquivo salvo ou None
     """
     arquivos = set()
+    categorias = {
+        "todos": ("novos", "desatualizados"),
+        "novos": ("novos",),
+        "desatualizados": ("desatualizados",),
+    }.get(filtro, ("novos", "desatualizados"))
     
     for resultado in resultados.values():
-        for item in resultado['novos']:
-            # NORMALIZA o caminho para barras invertidas do Windows
-            caminho_norm = os.path.normpath(item['entrada']['caminho'])
-            arquivos.add(caminho_norm)
-        for item in resultado['desatualizados']:
-            # NORMALIZA o caminho para barras invertidas do Windows
-            caminho_norm = os.path.normpath(item['entrada']['caminho'])
-            arquivos.add(caminho_norm)
+        for categoria in categorias:
+            for item in resultado[categoria]:
+                # NORMALIZA o caminho para barras invertidas do Windows
+                caminho_norm = os.path.normpath(item['entrada']['caminho'])
+                arquivos.add(caminho_norm)
     
     if not arquivos:
         return None

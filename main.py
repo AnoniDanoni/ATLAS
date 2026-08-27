@@ -1450,11 +1450,37 @@ class MonitorApp(tk.Tk):
             
             resultado_abertura = abrir_revit(caminho_revit)
         
-        def gerar_relatorio():
+        def contar_arquivos_set(filtro):
+            categorias = {
+                "todos": ("novos", "desatualizados"),
+                "novos": ("novos",),
+                "desatualizados": ("desatualizados",),
+            }.get(filtro, ("novos", "desatualizados"))
+
+            arquivos = set()
+            for resultado in self.resultados.values():
+                for categoria in categorias:
+                    for item in resultado[categoria]:
+                        arquivos.add(os.path.normpath(item['entrada']['caminho']))
+            return len(arquivos)
+
+        def gerar_relatorio(filtro="todos", label="Todos"):
+            if contar_arquivos_set(filtro) == 0:
+                messagebox.showwarning("Aviso", f"Nenhum arquivo encontrado para gerar set: {label}.")
+                return
+
             dialog.destroy()
-            destino = set_module.gerar_set(self.resultados, parent=self)
+            destino = set_module.gerar_set(self.resultados, parent=self, filtro=filtro)
             if destino:
                 messagebox.showinfo("Relatório Gerado", f"Relatório salvo em:\n{destino}")
+
+        def abrir_menu_gerar_set():
+            menu = tk.Menu(dialog, tearoff=0, bg=self.bg_secundario, fg=self.fg_texto,
+                           activebackground=self.cor_acento, activeforeground="white")
+            menu.add_command(label="Todos", command=lambda: gerar_relatorio("todos", "Todos"))
+            menu.add_command(label="Desatualizado", command=lambda: gerar_relatorio("desatualizados", "Desatualizado"))
+            menu.add_command(label="Novos", command=lambda: gerar_relatorio("novos", "Novos"))
+            menu.tk_popup(btn_gerar_set.winfo_rootx(), btn_gerar_set.winfo_rooty() + btn_gerar_set.winfo_height())
         
         ttk.Button(
             buttons_inner,
@@ -1463,12 +1489,13 @@ class MonitorApp(tk.Tk):
             width=11
         ).pack(side="left", padx=2)
         
-        ttk.Button(
+        btn_gerar_set = ttk.Button(
             buttons_inner,
             text="Gerar set",
-            command=gerar_relatorio,
+            command=abrir_menu_gerar_set,
             width=11
-        ).pack(side="left", padx=2)
+        )
+        btn_gerar_set.pack(side="left", padx=2)
         
         ttk.Button(
             buttons_inner,
