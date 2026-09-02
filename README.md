@@ -9,3 +9,8 @@ quanto um arquivo novo.
 Após realizar a verificação da pasta, o ATLAS te dá um relatório dos arquivos que estão desatualizados ou novos, juntamente com o caminho clicável, para facilitar o processo
 de ida até a pasta desejada.
 
+
+
+<img width="617" height="313" alt="image" src="https://github.com/user-attachments/assets/68f788da-4b1d-4b3b-8c33-253c6b96d197" />
+<img width="344" height="235" alt="image" src="https://github.com/user-attachments/assets/37d0a2e7-5e44-40a3-b8a9-997edbe32837" />
+<img width="1116" height="871" alt="image" src="https://github.com/user-attachments/assets/8f63970a-2cb6-453e-88d1-678070dd9504" />
