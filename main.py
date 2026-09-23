@@ -304,6 +304,13 @@ class JanelaRelatorio(tk.Frame):
             cursor="hand2"
         )
         btn_exportar.pack(side="right")
+        self.btn_gerar_set = tk.Button(
+            header_frame, text="Gerar set", command=self._abrir_menu_set,
+            bg="#272C3F", fg=self.fg_relatorio, activebackground="#30364A",
+            activeforeground=self.fg_relatorio, relief="flat", bd=0,
+            padx=12, pady=9, font=("Segoe UI", 11, "bold"), cursor="hand2"
+        )
+        self.btn_gerar_set.pack(side="right", padx=(0, 10))
         icon_label = tk.Label(btn_exportar, image=self.csv_icon, bg="#272C3F", cursor="hand2")
         icon_label.pack(side="left", padx=(12, 6), pady=9)
         text_label = tk.Label(
@@ -354,6 +361,26 @@ class JanelaRelatorio(tk.Frame):
             self._criar_aba_scroll(tab)
 
         self._selecionar_aba("todos")
+
+    def _abrir_menu_set(self):
+        menu = tk.Menu(self, tearoff=0, bg=self.bg_secundario, fg=self.fg_texto,
+                       activebackground=self.bg_nav_ativa, activeforeground=self.fg_texto)
+        for filtro, label in (("todos", "Todos"), ("desatualizados", "Desatualizado"), ("novos", "Novos")):
+            menu.add_command(label=label, command=lambda f=filtro, l=label: self._gerar_set(f, l))
+        try:
+            menu.tk_popup(self.btn_gerar_set.winfo_rootx(),
+                          self.btn_gerar_set.winfo_rooty() + self.btn_gerar_set.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _gerar_set(self, filtro, label):
+        categorias = ("novos", "desatualizados") if filtro == "todos" else (filtro,)
+        if not any(resultado[categoria] for resultado in self.resultados.values() for categoria in categorias):
+            messagebox.showwarning("Aviso", f"Nenhum arquivo encontrado para gerar set: {label}.", parent=self)
+            return
+        destino = set_module.gerar_set(self.resultados, parent=self, filtro=filtro)
+        if destino:
+            messagebox.showinfo("Set Gerado", f"Set salvo em:\n{destino}", parent=self)
 
     def _criar_icone_csv(self, bg, fg, accent):
         icon = tk.PhotoImage(width=14, height=14)
