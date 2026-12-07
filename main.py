@@ -7,17 +7,17 @@ import threading
 import os
 import copy
 from datetime import datetime
+from queue import Empty, Queue
 
 import set as set_module
-from loading_screen import tela_carregamento
 
 from core import (
     DIRETORIO_ATLAS, CONFIG_FILE,
     carregar_config, salvar_config, 
     obter_pastas_sessao, atualizar_pastas_sessao,
-    detectar_versoes_revit, abrir_revit,
-    verificar_atualizacoes, extrair_nome_base
+    verificar_atualizacoes
 )
+from revit import abrir_revit, atualizar_no_revit, detectar_versoes_revit, montar_lote
 
 from ui import (
     JanelaSelecaoRevit, JanelaSelecaoPastas,
@@ -311,6 +311,9 @@ class JanelaRelatorio(tk.Frame):
             padx=12, pady=9, font=("Segoe UI", 11, "bold"), cursor="hand2"
         )
         self.btn_gerar_set.pack(side="right", padx=(0, 10))
+        ttk.Button(header_frame, text="Atualizar no Revit", command=self.parent._atualizar_no_revit).pack(
+            side="right", padx=(0, 10)
+        )
         icon_label = tk.Label(btn_exportar, image=self.csv_icon, bg="#272C3F", cursor="hand2")
         icon_label.pack(side="left", padx=(12, 6), pady=9)
         text_label = tk.Label(
@@ -1159,7 +1162,7 @@ class MonitorApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ATLAS")
-        self.geometry("500x230")
+        self.geometry("500x270")
         self.resizable(False, False)
         
         self.bg_principal = "#36393F"
@@ -1180,6 +1183,7 @@ class MonitorApp(tk.Tk):
         self.sessao_atual = self.config['sessao_ativa']
         self.pastas = obter_pastas_sessao(self.config, self.sessao_atual)
         self.resultados = {}
+        self.progresso_revit = None
 
         ult = self.config.get('ultimas_extensoes', {})
         self.ultimo_entrada = ult.get('entrada', 'rvt')
@@ -1263,6 +1267,10 @@ class MonitorApp(tk.Tk):
         ttk.Button(
             frame_botoes, text="📊 Relatório", width=25, command=self._abrir_relatorio
         ).grid(row=1, column=1, padx=8, pady=4)
+        ttk.Button(
+            frame_botoes, text="Abrir Revit", width=25, command=self._abrir_revit
+        ).grid(row=2, column=0, columnspan=2, pady=4)
+
     def _atualizar_combo_sessoes(self):
         """Atualiza o combobox com as sessões disponíveis"""
         sessoes = list(self.config['sessoes'].keys())
@@ -1286,6 +1294,7 @@ class MonitorApp(tk.Tk):
     def carregar_sessao_ativa(self):
         """Carrega as pastas da sessão ativa"""
         self.pastas = obter_pastas_sessao(self.config, self.sessao_atual)
+        self.resultados = {}
         self._atualizar_combo_sessoes()
 
     def _gerenciar_sessoes(self):
@@ -1330,8 +1339,8 @@ class MonitorApp(tk.Tk):
             self.tela_relatorio.destroy()
             self.tela_relatorio = None
         self.tela_principal.pack(fill="both", expand=True)
-        self.minsize(500, 230)
-        self.geometry("500x230")
+        self.minsize(500, 270)
+        self.geometry("500x270")
         self.resizable(False, False)
 
     def log_console(self, msg: str):
@@ -1345,6 +1354,96 @@ class MonitorApp(tk.Tk):
 
     def rodar_em_thread(self, func):
         threading.Thread(target=func, daemon=True).start()
+
+    def _selecionar_revit(self, atualizar=False):
+        janela = JanelaSelecaoRevit(self, detectar_versoes_revit(), atualizar=atualizar)
+        self.wait_window(janela)
+        return janela
+
+    def _abrir_revit(self):
+        janela = self._selecionar_revit()
+        if janela.revit_selecionado:
+            try:
+                abrir_revit(janela.revit_selecionado[1])
+            except Exception as erro:
+                messagebox.showerror("Abrir Revit", str(erro), parent=self)
+
+    def _atualizar_no_revit(self):
+        if self.progresso_revit:
+            self.progresso_revit.deiconify()
+            self.progresso_revit.lift()
+            return
+        if not any(r['novos'] or r['desatualizados'] for r in self.resultados.values()):
+            messagebox.showinfo("Atualizar no Revit", "Nenhum arquivo novo ou desatualizado na verificação.", parent=self)
+            return
+
+        selecao = self._selecionar_revit(atualizar=True)
+        if not selecao.revit_selecionado:
+            return
+        lote = montar_lote(self.resultados, selecao.escopo.get(), selecao.acao.get(), selecao.destino)
+        if not lote:
+            messagebox.showinfo("Atualizar no Revit", "Nenhum arquivo da seleção tem a saída configurada para este comando.", parent=self)
+            return
+
+        nome, executavel = selecao.revit_selecionado
+        sessao, pastas = self.sessao_atual, copy.deepcopy(self.pastas)
+        janela = self.progresso_revit = tk.Toplevel(self)
+        janela.title(nome)
+        janela.transient(self)
+        janela.protocol("WM_DELETE_WINDOW", janela.withdraw)
+        status = ttk.Label(janela, text="Preparando atualização…", padding=20)
+        status.pack()
+        fila = Queue()
+
+        def executar():
+            try:
+                retorno = atualizar_no_revit(executavel, lote, lambda texto: fila.put(("status", texto)))
+            except Exception as erro:
+                fila.put(("erro", str(erro)))
+                return
+            verificados = None
+            if any(item['success'] for item in retorno[0]):
+                fila.put(("status", "Conferindo as pastas de saída…"))
+                try:
+                    verificados = verificar_atualizacoes(pastas)
+                except OSError:
+                    pass
+            fila.put(("fim", (*retorno, verificados)))
+
+        def acompanhar():
+            while not fila.empty():
+                evento, valor = fila.get_nowait()
+                if evento == "status":
+                    status.configure(text=valor)
+                    continue
+                self.progresso_revit = None
+                janela.destroy()
+                if evento == "erro":
+                    messagebox.showerror("Atualizar no Revit", valor, parent=self)
+                    return
+
+                respostas, erro, log, verificados = valor
+                falhas = [(job, item) for job, item in zip(lote, respostas) if not item['success']]
+                sucessos = len(respostas) - len(falhas)
+                mensagem = f"{sucessos} concluído(s) de {len(lote)} · {len(falhas)} falha(s)."
+                for job, item in falhas[:3]:
+                    mensagem += f"\n\n{os.path.basename(job['file'])}\n{item['message']}"
+                if erro:
+                    mensagem += f"\n\n{erro}"
+                if log:
+                    mensagem += f"\n\nRelatório em {log}"
+                if verificados is not None and sessao == self.sessao_atual and pastas == self.pastas:
+                    self.resultados = self._filtrar_ignorados(verificados)
+                    if self.tela_relatorio:
+                        self.tela_relatorio.resultados = self.resultados
+                        self.tela_relatorio._aplicar_filtros()
+                mostrar = messagebox.showwarning if falhas or erro else messagebox.showinfo
+                mostrar("Atualização no Revit", mensagem, parent=self)
+                return
+            self.after(150, acompanhar)
+
+        self.rodar_em_thread(executar)
+        acompanhar()
 
     def _ignorar_arquivos(self):
         """Permite selecionar arquivos para ignorar da pasta selecionada"""
@@ -1362,7 +1461,7 @@ class MonitorApp(tk.Tk):
         self.visualizando_ignorados = False
 
         dialog = tk.Toplevel(self)
-        dialog.title("Verificação Concluída")
+        dialog.title("Verificando pastas")
         dialog.geometry("280x160")
         dialog.resizable(False, False)
         dialog.grab_set()
@@ -1372,13 +1471,14 @@ class MonitorApp(tk.Tk):
         header_frame = tk.Frame(dialog, bg=self.bg_principal)
         header_frame.pack(pady=5, padx=15)
         
-        tk.Label(
+        titulo_verificacao = tk.Label(
             header_frame,
-            text="✓ Verificação Concluída",
+            text="Verificando pastas…",
             font=("Segoe UI", 10, "bold"),
             background=self.bg_principal,
             foreground=self.cor_acento
-        ).pack(anchor="w")
+        )
+        titulo_verificacao.pack(anchor="w")
         
         info_frame = tk.Frame(dialog, bg=self.bg_principal)
         info_frame.pack(pady=(0, 5), padx=15, fill="both", expand=True)
@@ -1424,22 +1524,38 @@ class MonitorApp(tk.Tk):
         buttons_inner = tk.Frame(button_frame, bg=self.bg_principal)
         buttons_inner.pack(anchor="center")
         
+        fila = Queue()
+        pastas = copy.deepcopy(self.pastas)
+
         def tarefa_verificacao():
-            # Resetar TODOS os status e relatórios para nova verificação limpa
+            try:
+                fila.put((verificar_atualizacoes(pastas), None))
+            except Exception as erro:
+                fila.put((None, str(erro)))
+
+        def concluir_verificacao():
+            if not dialog.winfo_exists():
+                return
+            try:
+                resultados, erro = fila.get_nowait()
+            except Empty:
+                self.after(100, concluir_verificacao)
+                return
+            if erro is not None:
+                dialog.destroy()
+                messagebox.showerror("Verificar pastas", erro, parent=self)
+                return
+            self.resultados = self._filtrar_ignorados(resultados)
             self.config['status_arquivos'] = {}
             self.config['relatorios_inaptid'] = {}
             salvar_config(self.config)
-            
-            self.resultados = verificar_atualizacoes(self.pastas)
-            self.resultados = self._filtrar_ignorados(self.resultados)
-
-            total_novos = sum(len(r['novos']) for r in self.resultados.values())
-            total_desatualizados = sum(len(r['desatualizados']) for r in self.resultados.values())
-            total_atualizados = sum(len(r['atualizados']) for r in self.resultados.values())
-
-            info_labels['novos'].config(text=f"🆕 Novos: {total_novos}")
-            info_labels['desatualizados'].config(text=f"⚠️ Desatualizados: {total_desatualizados}")
-            info_labels['atualizados'].config(text=f"✅ Atualizados: {total_atualizados}")
+            dialog.title("Verificação concluída")
+            titulo_verificacao.configure(text="Verificação concluída")
+            for categoria, label in info_labels.items():
+                total = sum(len(r[categoria]) for r in self.resultados.values())
+                label.configure(text=f"{categoria.capitalize()} ({total})")
+            for botao in buttons_inner.winfo_children():
+                botao.state(["!disabled"])
         
         def abrir_relatorio():
             dialog.destroy()
@@ -1447,36 +1563,8 @@ class MonitorApp(tk.Tk):
         
         def atualizar():
             dialog.destroy()
-            
-            temp_file, command_file = set_module.gerar_temp_set(self.resultados)
-            
-            if not temp_file:
-                messagebox.showwarning("Aviso", "Nenhum arquivo novo ou desatualizado para processar.")
-                return
-            
-            versoes_revit = detectar_versoes_revit()
-            
-            if not versoes_revit:
-                messagebox.showerror("Revit Não Encontrado", "Nenhuma versão de Revit foi detectada no sistema.")
-                return
-            
-            janela_revit = JanelaSelecaoRevit(self, versoes_revit)
-            self.wait_window(janela_revit)
-            
-            if not janela_revit.revit_selecionado:
-                return
-            
-            nome_revit, caminho_revit = janela_revit.revit_selecionado
-            
-            tela = tela_carregamento(
-                titulo="Carregando Revit",
-                mensagem=f"Abrindo {nome_revit}...",
-                duracao=60,
-                parent=self
-            )
-            
-            resultado_abertura = abrir_revit(caminho_revit)
-        
+            self._atualizar_no_revit()
+
         def contar_arquivos_set(filtro):
             categorias = {
                 "todos": ("novos", "desatualizados"),
@@ -1531,7 +1619,10 @@ class MonitorApp(tk.Tk):
             width=11
         ).pack(side="left", padx=2)
         
+        for botao in buttons_inner.winfo_children():
+            botao.state(["disabled"])
         self.rodar_em_thread(tarefa_verificacao)
+        concluir_verificacao()
         self.wait_window(dialog)
 
     def _adicionar_pastas(self):
@@ -1647,7 +1738,7 @@ class MonitorApp(tk.Tk):
         saida_combo = ttk.Combobox(
             saida_frame,
             textvariable=saida_var,
-            values=["ifc", "nwc"],
+            values=["ifc", "nwc", "dwg"],
             state="readonly",
             width=25
         )

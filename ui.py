@@ -9,127 +9,72 @@ import json
 from datetime import datetime
 
 from core import (
-    salvar_config, obter_pastas_sessao, atualizar_pastas_sessao,
-    detectar_versoes_revit, abrir_revit
+    salvar_config, obter_pastas_sessao, atualizar_pastas_sessao
 )
+from revit import ACOES_CLOVEN, ESCOPO_ATUALIZACAO
 
 
 # ==================== JANELA DE SELEÇÃO DE REVIT ====================
 
 class JanelaSelecaoRevit(tk.Toplevel):
-    """Janela para seleção de versão Revit"""
-    
-    def __init__(self, parent, versoes):
+    def __init__(self, parent, versoes, atualizar=False):
         super().__init__(parent)
-        self.title("Selecionar Revit")
-        self.geometry("360x200")
+        self.title("Atualizar no Revit" if atualizar else "Abrir Revit")
         self.resizable(False, False)
-        self.grab_set()
         self.transient(parent)
-        self.configure(bg="#5865F2")
-        
-        self.versoes = versoes
+        self.versoes = list(versoes)
         self.revit_selecionado = None
-        
-        self._criar_interface()
+        self.destino = None
 
-    def _criar_interface(self):
-        ttk.Label(
-            self,
-            text="🔧 Selecionar Revit",
-            font=("Segoe UI", 10, "bold"),
-            background="#5865F2"
-        ).pack(pady=8, padx=10)
-        
-        ttk.Label(
-            self,
-            text="Qual versão deseja usar?",
-            font=("Segoe UI", 9),
-            background="#5865F2"
-        ).pack(pady=(0, 5))
-        
-        frame_lista = ttk.Frame(self)
-        frame_lista.pack(fill="both", expand=True, padx=15, pady=5)
-        
-        scrollbar = ttk.Scrollbar(frame_lista)
-        scrollbar.pack(side="right", fill="y")
-        
-        self.listbox = tk.Listbox(
-            frame_lista,
-            height=4,
-            yscrollcommand=scrollbar.set,
-            relief="groove",
-            borderwidth=1,
-            font=("Segoe UI", 9)
-        )
-        self.listbox.pack(side="left", fill="both", expand=True)
-        scrollbar.config(command=self.listbox.yview)
-        
-        for nome_versao, _ in self.versoes:
-            self.listbox.insert("end", nome_versao)
-        
+        conteudo = ttk.Frame(self, padding=16)
+        conteudo.pack(fill="both", expand=True)
+        ttk.Label(conteudo, text="Versão do Revit").grid(row=0, column=0, sticky="w")
+        self.combo = ttk.Combobox(conteudo, values=[nome for nome, _ in self.versoes], state="readonly", width=29)
+        self.combo.grid(row=1, column=0, sticky="ew", padx=(0, 8))
         if self.versoes:
-            self.listbox.selection_set(0)
-        
-        frame_botoes = ttk.Frame(self, padding="5")
-        frame_botoes.pack(pady=8, fill="x", padx=15)
-        
-        buttons_inner = ttk.Frame(frame_botoes)
-        buttons_inner.pack(anchor="center")
-        
-        ttk.Button(
-            buttons_inner,
-            text="✓ Selecionar",
-            command=self._confirmar,
-            width=13
-        ).pack(side="left", padx=3)
-        
-        ttk.Button(
-            buttons_inner,
-            text="🗺 Mapeamento",
-            command=self._fechar,
-            width=13
-        ).pack(side="left", padx=3)
-        
-        buttons_inner_2 = ttk.Frame(frame_botoes)
-        buttons_inner_2.pack(anchor="center", pady=5)
-        
-        ttk.Button(
-            buttons_inner_2,
-            text="🔍 Procurar",
-            command=self._fechar,
-            width=13
-        ).pack(side="left", padx=3)
-        
-        ttk.Button(
-            buttons_inner_2,
-            text="ℹ️ Informações",
-            command=self._fechar,
-            width=13
-        ).pack(side="left", padx=3)
-        
-        buttons_inner_3 = ttk.Frame(frame_botoes)
-        buttons_inner_3.pack(anchor="center", pady=5)
-        
-        ttk.Button(
-            buttons_inner_3,
-            text="✗ Fechar",
-            command=self._fechar,
-            width=13
-        ).pack(side="left", padx=3)
+            self.combo.current(0)
+        ttk.Button(conteudo, text="Procurar…", command=self._procurar).grid(row=1, column=1)
+
+        self.escopo = tk.StringVar(value=next(iter(ESCOPO_ATUALIZACAO)))
+        self.acao = tk.StringVar(value=next(iter(ACOES_CLOVEN)))
+        if atualizar:
+            for linha, (label, var, valores) in enumerate((
+                ("Modelos", self.escopo, ESCOPO_ATUALIZACAO),
+                ("Comando Cloven", self.acao, ACOES_CLOVEN),
+            ), start=1):
+                ttk.Label(conteudo, text=label).grid(row=linha * 2, column=0, sticky="w", pady=(12, 2))
+                ttk.Combobox(conteudo, textvariable=var, values=list(valores), state="readonly").grid(
+                    row=linha * 2 + 1, column=0, columnspan=2, sticky="ew"
+                )
+
+        botoes = ttk.Frame(conteudo)
+        botoes.grid(row=6, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(botoes, text="Cancelar", command=self.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(botoes, text="Atualizar" if atualizar else "Abrir", command=self._confirmar).pack(side="left")
+        self.bind("<Escape>", lambda event: self.destroy())
+        self.grab_set()
+
+    def _procurar(self):
+        caminho = filedialog.askopenfilename(parent=self, title="Localizar Revit.exe", filetypes=[("Revit", "Revit.exe")])
+        if not caminho:
+            return
+        if os.path.basename(caminho).lower() != "revit.exe":
+            messagebox.showwarning("Abrir Revit", "Selecione o arquivo Revit.exe.", parent=self)
+            return
+        self.versoes.append((caminho, os.path.normpath(caminho)))
+        self.combo.configure(values=[nome for nome, _ in self.versoes])
+        self.combo.current(len(self.versoes) - 1)
 
     def _confirmar(self):
-        sel = self.listbox.curselection()
-        if not sel:
-            messagebox.showinfo("Aviso", "Selecione uma versão de Revit")
+        indice = self.combo.current()
+        if indice < 0:
+            messagebox.showinfo("Abrir Revit", "Selecione uma versão ou localize o Revit.exe.", parent=self)
             return
-        
-        idx = sel[0]
-        self.revit_selecionado = self.versoes[idx]
-        self.destroy()
-
-    def _fechar(self):
-        self.revit_selecionado = None
+        if ACOES_CLOVEN[self.acao.get()][0] == "rvt":
+            self.destino = filedialog.askdirectory(parent=self, title="Pasta das cópias desanexadas")
+            if not self.destino:
+                return
+        self.revit_selecionado = self.versoes[indice]
         self.destroy()
 
 
@@ -948,7 +893,7 @@ class JanelaGerenciarPastas(tk.Toplevel):
         
         ttk.Label(frame, text="Extensão de Saída:", font=("Segoe UI", 10), background=self.bg_principal, foreground=self.fg_texto).pack(anchor="w", pady=(0, 5))
         saida_var = tk.StringVar(value=saida_padrao)
-        saida_combo = ttk.Combobox(frame, textvariable=saida_var, values=["ifc", "nwc"], state="readonly", width=30)
+        saida_combo = ttk.Combobox(frame, textvariable=saida_var, values=["ifc", "nwc", "dwg"], state="readonly", width=30)
         saida_combo.pack(anchor="w")
         
         resultado = [None]
