@@ -14,6 +14,149 @@ from core import (
 from revit import ACOES_CLOVEN, ESCOPO_ATUALIZACAO
 
 
+class JanelaProcessoNavis(tk.Toplevel):
+    def __init__(self, parent, config, nome_sessao):
+        super().__init__(parent)
+        self.title("Processo Navis")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.config_atlas = config
+        self.sessao = config['sessoes'][nome_sessao]
+
+        conteudo = ttk.Frame(self, padding=16)
+        conteudo.pack(fill="both", expand=True)
+        ttk.Label(conteudo, text=f"Sessão: {nome_sessao}").pack(anchor="w")
+
+        linha_areas = ttk.Frame(conteudo)
+        linha_areas.pack(fill="x", pady=(12, 0))
+        ttk.Button(linha_areas, text="Áreas", command=self._informar_areas).pack(side="left")
+        self.label_quantidade = ttk.Label(linha_areas)
+        self.label_quantidade.pack(side="left", padx=(10, 0))
+        self.abas_areas = ttk.Notebook(conteudo)
+        self._mostrar_quantidade()
+        self._montar_areas()
+
+        self.bind("<Escape>", lambda event: self.destroy())
+        self.grab_set()
+
+    def _mostrar_quantidade(self):
+        quantidade = self.sessao.get('quantidade_areas', "Pendente")
+        self.label_quantidade.configure(text=f"Quantidade: {quantidade}")
+
+    def _informar_areas(self):
+        quantidade = simpledialog.askinteger(
+            "Áreas", "Quantas áreas esta sessão possui?", parent=self,
+            initialvalue=self.sessao.get('quantidade_areas'), minvalue=0
+        )
+        self.grab_set()
+        if quantidade is None or quantidade == self.sessao.get('quantidade_areas'):
+            return
+
+        self.sessao['quantidade_areas'] = quantidade
+        salvar_config(self.config_atlas)
+        self._mostrar_quantidade()
+        self._montar_areas()
+
+    def _montar_areas(self):
+        quantidade = self.sessao.get('quantidade_areas', 0)
+        abas = self.abas_areas.tabs()
+        for aba in abas[quantidade:]:
+            self.abas_areas.forget(aba)
+            self.nametowidget(aba).destroy()
+
+        for numero in range(len(abas) + 1, quantidade + 1):
+            self._criar_aba_area(numero)
+
+        if quantidade:
+            self.abas_areas.pack(fill="both", expand=True, pady=(12, 0))
+        else:
+            self.abas_areas.pack_forget()
+            self.geometry("")
+        self.resizable(bool(quantidade), bool(quantidade))
+
+    def _criar_aba_area(self, numero):
+        area = str(numero)
+        aba = ttk.Frame(self.abas_areas, padding=10)
+        self.abas_areas.add(aba, text=self._nome_area(area))
+
+        painel = ttk.Frame(aba)
+        painel.pack(fill="both", expand=True)
+        painel.columnconfigure(0, weight=1)
+        painel.rowconfigure(0, weight=1)
+        lista = tk.Listbox(painel, width=62, height=8, selectmode=tk.EXTENDED, exportselection=False)
+        lista.grid(row=0, column=0, sticky="nsew")
+        vertical = ttk.Scrollbar(painel, orient="vertical", command=lista.yview)
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal = ttk.Scrollbar(painel, orient="horizontal", command=lista.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        lista.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+
+        pastas = self.sessao.get('pastas_navis_por_area', {}).get(area, [])
+        if pastas:
+            lista.insert(tk.END, *pastas)
+
+        botoes = ttk.Frame(aba)
+        botoes.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            botoes, text="Adicionar pasta", command=lambda: self._adicionar_pasta_area(area, lista)
+        ).pack(side="left")
+        ttk.Button(
+            botoes, text="Remover selecionadas", command=lambda: self._remover_pastas_area(area, lista)
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            botoes, text="Renomear área", command=lambda: self._renomear_area(area, aba)
+        ).pack(side="right")
+
+    def _nome_area(self, area):
+        return self.sessao.get('nomes_areas_navis', {}).get(area, f"Área {area}")
+
+    def _renomear_area(self, area, aba):
+        nome_atual = self._nome_area(area)
+        nome = simpledialog.askstring("Renomear área", "Nome da área", initialvalue=nome_atual, parent=self)
+        self.grab_set()
+        if nome is None:
+            return
+
+        nome = nome.strip()
+        if not nome:
+            messagebox.showwarning("Renomear área", "Informe um nome para a área.", parent=self)
+            return
+        if nome == nome_atual:
+            return
+
+        self.sessao.setdefault('nomes_areas_navis', {})[area] = nome
+        salvar_config(self.config_atlas)
+        self.abas_areas.tab(aba, text=nome)
+
+    def _adicionar_pasta_area(self, area, lista):
+        nome_area = self._nome_area(area)
+        caminho = filedialog.askdirectory(parent=self, title=f"Selecionar pasta para {nome_area}")
+        if not caminho:
+            return
+
+        caminho = os.path.normpath(caminho)
+        pastas = self.sessao.setdefault('pastas_navis_por_area', {}).setdefault(area, [])
+        chave = os.path.normcase(caminho)
+        if any(os.path.normcase(os.path.normpath(pasta)) == chave for pasta in pastas):
+            messagebox.showinfo(nome_area, "Esta pasta já está mapeada nesta área.", parent=self)
+            return
+
+        pastas.append(caminho)
+        salvar_config(self.config_atlas)
+        lista.insert(tk.END, caminho)
+
+    def _remover_pastas_area(self, area, lista):
+        selecionadas = lista.curselection()
+        if not selecionadas:
+            return
+
+        pastas = self.sessao['pastas_navis_por_area'][area]
+        for indice in reversed(selecionadas):
+            del pastas[indice]
+            lista.delete(indice)
+        salvar_config(self.config_atlas)
+
+
 # ==================== JANELA DE SELEÇÃO DE REVIT ====================
 
 class JanelaSelecaoRevit(tk.Toplevel):
@@ -287,6 +430,8 @@ class JanelaGerenciarSessoes(tk.Toplevel):
             pasta["caminho"] = self._normalizar_user_export_path(pasta.get("caminho"))
             if pasta.get("pasta_saida"):
                 pasta["pasta_saida"] = self._normalizar_user_export_path(pasta.get("pasta_saida"))
+        for pastas in sessao_exportada.get("pastas_navis_por_area", {}).values():
+            pastas[:] = [self._normalizar_user_export_path(pasta) for pasta in pastas]
         return sessao_exportada
 
     def _validar_pastas_importadas(self, pastas):
@@ -315,6 +460,19 @@ class JanelaGerenciarSessoes(tk.Toplevel):
             pastas_validas.append(pasta_validada)
 
         return pastas_validas
+
+    def _validar_pastas_navis_importadas(self, mapeamento):
+        if not isinstance(mapeamento, dict):
+            raise ValueError("O mapeamento Navis deve agrupar as pastas por área.")
+
+        validado = {}
+        for area, pastas in mapeamento.items():
+            if not area.isascii() or not area.isdecimal() or area.startswith("0"):
+                raise ValueError(f"Área inválida no mapeamento Navis: {area}.")
+            if not isinstance(pastas, list) or any(not isinstance(pasta, str) or not pasta.strip() for pasta in pastas):
+                raise ValueError(f"A Área {area} deve conter uma lista de caminhos de pasta.")
+            validado[area] = [self._resolver_user_import_path(pasta) for pasta in pastas]
+        return validado
 
     def _exportar_sessao(self):
         nome_sessao = self._obter_sessao_selecionada("exportar")
@@ -370,6 +528,15 @@ class JanelaGerenciarSessoes(tk.Toplevel):
                 raise ValueError("Arquivo nao parece ser uma sessao exportada pelo ATLAS.")
 
             pastas = self._validar_pastas_importadas(sessao.get("pastas", []))
+            quantidade_areas = sessao.get("quantidade_areas")
+            if "quantidade_areas" in sessao and (type(quantidade_areas) is not int or quantidade_areas < 0):
+                raise ValueError("A quantidade de áreas deve ser um inteiro maior ou igual a zero.")
+            pastas_navis = self._validar_pastas_navis_importadas(sessao.get("pastas_navis_por_area", {}))
+            nomes_areas = sessao.get("nomes_areas_navis", {})
+            if not isinstance(nomes_areas, dict) or any(
+                not isinstance(nome, str) or not nome.strip() for nome in nomes_areas.values()
+            ):
+                raise ValueError("Os nomes das áreas Navis devem ser textos preenchidos.")
             if not nome_sessao:
                 nome_sessao = "Sessao importada"
 
@@ -386,11 +553,18 @@ class JanelaGerenciarSessoes(tk.Toplevel):
                         nome_final = f"{base} ({contador})"
                         contador += 1
 
-            self.config['sessoes'][nome_final] = {
+            sessao_importada = {
                 "data_criacao": sessao.get("data_criacao", datetime.now().strftime("%d/%m/%Y %H:%M:%S")),
                 "ultima_modificacao": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
                 "pastas": pastas
             }
+            if quantidade_areas is not None:
+                sessao_importada["quantidade_areas"] = quantidade_areas
+            if pastas_navis:
+                sessao_importada["pastas_navis_por_area"] = pastas_navis
+            if nomes_areas:
+                sessao_importada["nomes_areas_navis"] = nomes_areas
+            self.config['sessoes'][nome_final] = sessao_importada
             self.config['sessao_ativa'] = nome_final
             self.sessao_modificada = True
             salvar_config(self.config)

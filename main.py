@@ -20,7 +20,7 @@ from core import (
 from revit import abrir_revit, atualizar_no_revit, detectar_versoes_revit, montar_lote
 
 from ui import (
-    JanelaSelecaoRevit, JanelaSelecaoPastas,
+    JanelaSelecaoRevit, JanelaSelecaoPastas, JanelaProcessoNavis,
     JanelaGerenciarSessoes, JanelaGerenciarPastas
 )
 
@@ -1269,7 +1269,10 @@ class MonitorApp(tk.Tk):
         ).grid(row=1, column=1, padx=8, pady=4)
         ttk.Button(
             frame_botoes, text="Abrir Revit", width=25, command=self._abrir_revit
-        ).grid(row=2, column=0, columnspan=2, pady=4)
+        ).grid(row=2, column=0, padx=8, pady=4)
+        ttk.Button(
+            frame_botoes, text="Processo Navis", width=25, command=self._abrir_processo_navis
+        ).grid(row=2, column=1, padx=8, pady=4)
 
     def _atualizar_combo_sessoes(self):
         """Atualiza o combobox com as sessões disponíveis"""
@@ -1304,6 +1307,9 @@ class MonitorApp(tk.Tk):
     def _gerenciar_pastas(self):
         """Abre janela de gerenciamento de pastas"""
         JanelaGerenciarPastas(self, self.config, self.bg_principal, self.bg_secundario, self.fg_texto, self.fg_texto_secundario)
+
+    def _abrir_processo_navis(self):
+        JanelaProcessoNavis(self, self.config, self.sessao_atual)
 
     def _abrir_relatorio(self):
         """Mostra o relatório dentro da janela principal"""
