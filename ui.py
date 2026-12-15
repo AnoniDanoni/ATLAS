@@ -6,42 +6,371 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import os
 import copy
 import json
+import threading
 from datetime import datetime
+from queue import Empty, Queue
 
 from core import (
     salvar_config, obter_pastas_sessao, atualizar_pastas_sessao
 )
+from navisworks import SessaoNavisworks
 from revit import ACOES_CLOVEN, ESCOPO_ATUALIZACAO
 
 
 class JanelaProcessoNavis(tk.Toplevel):
+    FUNDO = "#121722"
+    SUPERFICIE = "#1C2534"
+    CAMPO = "#141B28"
+    BORDA = "#344258"
+    TEXTO = "#F1F5FC"
+    TEXTO_SECUNDARIO = "#B4C1D5"
+    ACENTO = "#ABC7FF"
+
     def __init__(self, parent, config, nome_sessao):
         super().__init__(parent)
         self.title("Processo Navis")
-        self.resizable(False, False)
         self.transient(parent)
+        self.configure(bg=self.FUNDO)
         self.config_atlas = config
         self.sessao = config['sessoes'][nome_sessao]
+        self.areas_habilitadas = None
+        self._configurar_estilos()
 
-        conteudo = ttk.Frame(self, padding=16)
+        conteudo = tk.Frame(self, bg=self.FUNDO, padx=24, pady=22)
         conteudo.pack(fill="both", expand=True)
-        ttk.Label(conteudo, text=f"Sessão: {nome_sessao}").pack(anchor="w")
+        self._criar_cabecalho(conteudo, nome_sessao)
+        self._criar_seletor_nwf(conteudo)
 
-        linha_areas = ttk.Frame(conteudo)
-        linha_areas.pack(fill="x", pady=(12, 0))
-        ttk.Button(linha_areas, text="Áreas", command=self._informar_areas).pack(side="left")
-        self.label_quantidade = ttk.Label(linha_areas)
-        self.label_quantidade.pack(side="left", padx=(10, 0))
-        self.abas_areas = ttk.Notebook(conteudo)
+        linha_areas = tk.Frame(conteudo, bg=self.FUNDO)
+        linha_areas.pack(fill="x", pady=(18, 10))
+        ttk.Label(linha_areas, text="Mapeamento por área", style="Navis.Section.TLabel").pack(side="left")
+        self.label_quantidade = ttk.Label(linha_areas, style="Navis.Muted.TLabel")
+        self.label_quantidade.pack(side="left", padx=(12, 0))
+        ttk.Button(
+            linha_areas, text="Áreas", style="Navis.TButton", command=self._informar_areas
+        ).pack(side="right")
+        ttk.Button(
+            linha_areas, text="Carregar NWF de áreas", style="Navis.TButton", command=self._selecionar_nwfs
+        ).pack(side="right", padx=(0, 8))
+
+        self._criar_navegacao_areas(conteudo)
+        self.estado_vazio = ttk.Label(
+            conteudo, text="Defina a quantidade de áreas para começar o mapeamento.",
+            style="Navis.CardMuted.TLabel", padding=(16, 18)
+        )
         self._mostrar_quantidade()
         self._montar_areas()
 
-        self.bind("<Escape>", lambda event: self.destroy())
+        largura = self.winfo_screenwidth()
+        altura = self.winfo_screenheight()
+        self.geometry(f"{min(1080, largura - 40)}x{min(720, altura - 80)}")
+        self.minsize(min(900, largura - 40), min(540, altura - 80))
+        self.bind("<Escape>", lambda evento: self.destroy())
         self.grab_set()
 
+    def _configurar_estilos(self):
+        estilo = ttk.Style(self)
+        fonte = ("Segoe UI", 10)
+        estilo.configure("Navis.Section.TLabel", background=self.FUNDO, foreground=self.TEXTO,
+                         font=("Segoe UI", 13, "bold"))
+        estilo.configure("Navis.Muted.TLabel", background=self.FUNDO, foreground=self.TEXTO_SECUNDARIO, font=fonte)
+        estilo.configure("Navis.Card.TLabel", background=self.SUPERFICIE, foreground=self.TEXTO,
+                         font=("Segoe UI", 11, "bold"))
+        estilo.configure("Navis.CardMuted.TLabel", background=self.SUPERFICIE, foreground=self.TEXTO_SECUNDARIO,
+                         font=fonte)
+
+        estilo.configure("Navis.TButton", background="#28364C", foreground=self.TEXTO, bordercolor=self.BORDA,
+                         lightcolor="#28364C", darkcolor="#28364C", focuscolor=self.ACENTO,
+                         padding=(12, 7), font=("Segoe UI", 9, "bold"))
+        estilo.map("Navis.TButton", background=[("pressed", "#354969"), ("active", "#334560")],
+                   foreground=[("disabled", "#8495AD"), ("!disabled", self.TEXTO)],
+                   bordercolor=[("focus", self.ACENTO), ("!focus", self.BORDA)])
+        estilo.configure("Navis.Primary.TButton", background="#3466D4", foreground="#FFFFFF",
+                         bordercolor="#5380E2", lightcolor="#3466D4", darkcolor="#3466D4",
+                         padding=(16, 10), font=("Segoe UI", 10, "bold"))
+        estilo.map("Navis.Primary.TButton",
+                   background=[("disabled", "#314368"), ("pressed", "#2956B8"), ("active", "#4072DE")],
+                   foreground=[("disabled", "#C0CDE5"), ("!disabled", "#FFFFFF")],
+                   bordercolor=[("focus", "#D1E0FF"), ("!focus", "#5380E2")])
+
+        estilo.configure("Navis.TEntry", fieldbackground=self.CAMPO, foreground=self.TEXTO,
+                         bordercolor=self.BORDA, lightcolor=self.CAMPO, darkcolor=self.CAMPO, padding=(10, 7))
+        estilo.map("Navis.TEntry", fieldbackground=[("readonly", self.CAMPO)],
+                   foreground=[("readonly", self.TEXTO)], bordercolor=[("focus", self.ACENTO)])
+        for eixo in ("Vertical", "Horizontal"):
+            nome = f"Navis.{eixo}.TScrollbar"
+            estilo.configure(nome, background="#40516C", troughcolor=self.CAMPO, bordercolor=self.CAMPO,
+                             lightcolor=self.CAMPO, darkcolor=self.CAMPO, arrowcolor=self.TEXTO_SECUNDARIO)
+            estilo.map(nome, background=[("active", "#60799C")])
+
+    def _criar_cabecalho(self, parent, nome_sessao):
+        cabecalho = tk.Frame(parent, bg="#192235", highlightbackground=self.BORDA, highlightthickness=1)
+        cabecalho.pack(fill="x", pady=(0, 14))
+        tk.Frame(cabecalho, bg="#5083EE", height=3).pack(fill="x")
+        conteudo = tk.Frame(cabecalho, bg="#192235", padx=18, pady=14)
+        conteudo.pack(fill="x")
+
+        acoes = tk.Frame(conteudo, bg="#192235")
+        acoes.pack(side="right", padx=(16, 0))
+        self.botao_abrir_navis = ttk.Button(
+            acoes, text="Abrir no Navisworks 2024", style="Navis.Primary.TButton", command=self._abrir_nwfs_habilitados
+        )
+        self.botao_abrir_navis.pack(anchor="e")
+        self.label_modelo_abertura = tk.Label(
+            acoes, bg="#192235", fg=self.TEXTO_SECUNDARIO, font=("Segoe UI", 9), wraplength=235, justify="right"
+        )
+        self.label_modelo_abertura.pack(anchor="e", pady=(5, 0))
+
+        tk.Label(conteudo, text="Processo Navis", bg="#192235", fg=self.TEXTO,
+                 font=("Segoe UI", 21, "bold")).pack(anchor="w")
+        tk.Label(conteudo, text=nome_sessao, bg="#192235", fg=self.TEXTO_SECUNDARIO, font=("Segoe UI", 10),
+                 wraplength=350, justify="left").pack(anchor="w", pady=(2, 0))
+
+    def _nwfs_mapeados(self):
+        caminhos = self.sessao.get('nwf_por_area', {})
+        areas = map(str, range(1, self.sessao.get('quantidade_areas', 0) + 1))
+        return [(area, caminhos[area]) for area in areas if caminhos.get(area)]
+
+    def _area_habilitada(self, area):
+        return self.areas_habilitadas is None or area in self.areas_habilitadas
+
+    def _mostrar_modelo_abertura(self):
+        mapeados = self._nwfs_mapeados()
+        habilitados = [area for area, _ in mapeados if self._area_habilitada(area)]
+        if habilitados:
+            texto = self._nome_area(habilitados[0])
+            if len(habilitados) > 1:
+                texto += f" · {len(habilitados)} NWF selecionados"
+        else:
+            texto = "Nenhum NWF selecionado" if mapeados else "Mapeie um NWF de área"
+        self.label_modelo_abertura.configure(text=texto)
+
+    def _selecionar_nwfs(self):
+        titulo = "Carregar NWF de áreas"
+        mapeados = self._nwfs_mapeados()
+        if not mapeados:
+            messagebox.showinfo(titulo, "Mapeie o NWF de pelo menos uma área.", parent=self)
+            return
+
+        janela = tk.Toplevel(self, bg=self.FUNDO)
+        janela.title(titulo)
+        janela.transient(self)
+        quadro = tk.Frame(janela, bg=self.FUNDO, padx=14, pady=14)
+        quadro.pack(fill="both", expand=True)
+        quadro.columnconfigure(0, weight=1)
+        quadro.rowconfigure(1, weight=1)
+        ttk.Label(quadro, text="Clique para marcar ou desmarcar os NWFs da sequência.",
+                  style="Navis.Muted.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        lista = tk.Listbox(
+            quadro, width=58, height=min(14, len(mapeados)), selectmode=tk.MULTIPLE, exportselection=False,
+            bg=self.CAMPO, fg=self.TEXTO, selectbackground="#2B4672", selectforeground="#FFFFFF",
+            relief="flat", font=("Segoe UI", 10)
+        )
+        lista.grid(row=1, column=0, sticky="nsew")
+        vertical = ttk.Scrollbar(quadro, orient="vertical", command=lista.yview, style="Navis.Vertical.TScrollbar")
+        vertical.grid(row=1, column=1, sticky="ns")
+        horizontal = ttk.Scrollbar(quadro, orient="horizontal", command=lista.xview, style="Navis.Horizontal.TScrollbar")
+        horizontal.grid(row=2, column=0, sticky="ew")
+        lista.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        for indice, (area, caminho) in enumerate(mapeados):
+            lista.insert(tk.END, f"{self._nome_area(area)} · {os.path.basename(caminho)}")
+            if self._area_habilitada(area):
+                lista.selection_set(indice)
+
+        def fechar(evento=None):
+            janela.destroy()
+            self.grab_set()
+
+        def aplicar():
+            self.areas_habilitadas = {mapeados[indice][0] for indice in lista.curselection()}
+            self._mostrar_modelo_abertura()
+            fechar()
+
+        acoes = tk.Frame(quadro, bg=self.FUNDO)
+        acoes.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Button(acoes, text="Aplicar", style="Navis.Primary.TButton", command=aplicar).pack(side="right")
+        ttk.Button(acoes, text="Cancelar", style="Navis.TButton", command=fechar).pack(side="right", padx=(0, 8))
+        janela.protocol("WM_DELETE_WINDOW", fechar)
+        janela.bind("<Escape>", fechar)
+        janela.grab_set()
+        lista.focus_set()
+
+    def _abrir_nwfs_habilitados(self):
+        pastas_por_area = self.sessao.get('pastas_navis_por_area', {})
+        mapeamentos = [
+            (self._nome_area(area), caminho, tuple(pastas_por_area.get(area, ())))
+            for area, caminho in self._nwfs_mapeados() if self._area_habilitada(area)
+        ]
+        restantes = iter(mapeamentos)
+        primeiro = next(restantes, None)
+        if primeiro is None:
+            messagebox.showinfo("Abrir no Navisworks 2024", "Selecione pelo menos um NWF de área.", parent=self)
+            return
+        self._abrir_area_navis(primeiro, restantes, SessaoNavisworks())
+
+    def _abrir_area_navis(self, mapeamento, restantes, sessao_navis):
+        nome_area, caminho, pastas_area = mapeamento
+        if self.winfo_exists():
+            self.botao_abrir_navis.configure(state="disabled", text="Abrindo modelo…")
+        atlas = self.master
+        fila = Queue()
+
+        def abrir():
+            try:
+                faltantes = sessao_navis.abrir_nwf(caminho, pastas_area)
+            except (OSError, RuntimeError, ValueError) as erro:
+                fila.put((None, str(erro)))
+            else:
+                fila.put((faltantes, None))
+
+        def finalizar():
+            self._encerrar_verificacao_navis(sessao_navis)
+
+        def acompanhar():
+            try:
+                faltantes, erro = fila.get_nowait()
+            except Empty:
+                atlas.after(150, acompanhar)
+                return
+            pai = atlas.grab_current() or atlas
+            if erro is not None:
+                finalizar()
+                messagebox.showerror(f"Abrir no Navisworks 2024 · {nome_area}", erro, parent=pai)
+                return
+            atlas.event_generate("<<oi>>", when="tail")
+            proxima = next(restantes, None)
+
+            def confirmar():
+                if proxima is None:
+                    finalizar()
+                else:
+                    self._abrir_area_navis(proxima, restantes, sessao_navis)
+
+            self._mostrar_nwcs_faltantes(pai, nome_area, faltantes, confirmar, finalizar, sessao_navis, caminho)
+
+        threading.Thread(target=abrir, daemon=True).start()
+        atlas.after(150, acompanhar)
+
+    def _encerrar_verificacao_navis(self, sessao_navis):
+        threading.Thread(target=sessao_navis.fechar, daemon=True).start()
+        if self.winfo_exists():
+            self.botao_abrir_navis.configure(state="normal", text="Abrir no Navisworks 2024")
+
+    def _mostrar_nwcs_faltantes(self, pai, nome_area, nomes, confirmar, finalizar, sessao_navis, caminho_modelo):
+        janela = tk.Toplevel(pai, bg=self.FUNDO)
+        janela.title(f"NWC faltantes · {nome_area}")
+        janela.transient(pai)
+
+        quadro = tk.Frame(janela, bg=self.FUNDO)
+        quadro.pack(fill="both", expand=True, padx=12, pady=12)
+        quadro.columnconfigure(0, weight=1)
+        quadro.rowconfigure(0, weight=1)
+        if nomes:
+            lista = tk.Listbox(
+                quadro, width=max(36, min(90, max(map(len, nomes)))), height=min(16, len(nomes)),
+                bg=self.CAMPO, fg=self.TEXTO, font=("Segoe UI", 10), selectbackground="#2B4672",
+                selectforeground="#FFFFFF", relief="flat", borderwidth=0, highlightthickness=0,
+            )
+            lista.grid(row=0, column=0, sticky="nsew")
+            vertical = ttk.Scrollbar(quadro, orient="vertical", command=lista.yview, style="Navis.Vertical.TScrollbar")
+            vertical.grid(row=0, column=1, sticky="ns")
+            horizontal = ttk.Scrollbar(quadro, orient="horizontal", command=lista.xview, style="Navis.Horizontal.TScrollbar")
+            horizontal.grid(row=1, column=0, sticky="ew")
+            lista.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+            lista.insert(tk.END, *nomes)
+        else:
+            ttk.Label(quadro, text="Nenhum NWC faltante.", style="Navis.Muted.TLabel").grid(row=0, column=0, sticky="w")
+
+        grab_anterior = pai.grab_current()
+        publicando = False
+
+        def fechar(evento=None):
+            janela.destroy()
+            if grab_anterior is not None and grab_anterior.winfo_exists():
+                grab_anterior.grab_set()
+
+        def aceitar(evento=None):
+            if not publicando:
+                fechar()
+                confirmar()
+            return "break"
+
+        def cancelar(evento=None):
+            if not publicando:
+                fechar()
+                finalizar()
+
+        def gerar_nwd(evento=None):
+            nonlocal publicando
+            if publicando:
+                return "break"
+
+            inicial = os.path.splitext(os.path.basename(caminho_modelo))[0] + '.nwd'
+            destino = filedialog.asksaveasfilename(
+                parent=janela, title="Salvar NWD", initialdir=os.path.dirname(caminho_modelo),
+                initialfile=inicial, defaultextension=".nwd", filetypes=[("Navisworks NWD", "*.nwd")],
+                confirmoverwrite=True,
+            )
+            if not destino:
+                return "break"
+            if os.path.splitext(destino)[1].lower() != '.nwd':
+                messagebox.showwarning("Gerar NWD", "Escolha um destino com extensão .nwd.", parent=janela)
+                return "break"
+
+            publicando = True
+            botao_nwd.configure(state="disabled", text="Salvando NWF e publicando NWD…")
+            botao_ok.configure(state="disabled")
+            fila = Queue()
+
+            def publicar():
+                nwf_salvo = None
+                try:
+                    nwf_salvo = sessao_navis.salvar_nwf(caminho_modelo)
+                    sessao_navis.publicar_nwd(nwf_salvo, destino)
+                except (OSError, RuntimeError, ValueError) as erro:
+                    fila.put((nwf_salvo, str(erro)))
+                else:
+                    fila.put((nwf_salvo, None))
+
+            def acompanhar():
+                nonlocal publicando
+                try:
+                    nwf_salvo, erro = fila.get_nowait()
+                except Empty:
+                    janela.after(150, acompanhar)
+                    return
+                publicando = False
+                botao_nwd.configure(state="normal", text="Gerar NWD")
+                botao_ok.configure(state="normal")
+                if erro is None:
+                    messagebox.showinfo("Gerar NWD", f"NWF salvo em\n{nwf_salvo}\n\nNWD salvo em\n{destino}", parent=janela)
+                elif nwf_salvo:
+                    messagebox.showerror("Gerar NWD", f"NWF salvo em\n{nwf_salvo}\n\nFalha ao publicar o NWD.\n{erro}", parent=janela)
+                else:
+                    messagebox.showerror("Gerar NWD", f"Falha ao salvar o NWF.\n{erro}", parent=janela)
+
+            threading.Thread(target=publicar, daemon=True).start()
+            janela.after(150, acompanhar)
+            return "break"
+
+        acoes = tk.Frame(quadro, bg=self.FUNDO)
+        acoes.grid(row=2, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        botao_ok = ttk.Button(acoes, text="OK", style="Navis.TButton", command=aceitar)
+        botao_ok.pack(side="right")
+        botao_nwd = ttk.Button(acoes, text="Gerar NWD", style="Navis.TButton", command=gerar_nwd)
+        botao_nwd.pack(side="right", padx=(0, 8))
+        janela.protocol("WM_DELETE_WINDOW", cancelar)
+        janela.bind("<Escape>", cancelar)
+        botao_ok.bind("<Return>", aceitar)
+        botao_nwd.bind("<Return>", gerar_nwd)
+        janela.grab_set()
+        botao_ok.focus_set()
+
     def _mostrar_quantidade(self):
-        quantidade = self.sessao.get('quantidade_areas', "Pendente")
-        self.label_quantidade.configure(text=f"Quantidade: {quantidade}")
+        quantidade = self.sessao.get('quantidade_areas', 0)
+        self.label_quantidade.configure(text=f"{quantidade} configuradas")
+        self._mostrar_modelo_abertura()
 
     def _informar_areas(self):
         quantidade = simpledialog.askinteger(
@@ -57,60 +386,201 @@ class JanelaProcessoNavis(tk.Toplevel):
         self._mostrar_quantidade()
         self._montar_areas()
 
+    def _criar_navegacao_areas(self, parent):
+        self.painel_areas = tk.Frame(parent, bg=self.FUNDO)
+        lateral = tk.Frame(self.painel_areas, bg=self.SUPERFICIE, highlightbackground=self.BORDA,
+                           highlightthickness=1)
+        lateral.pack(side="left", fill="y", padx=(0, 12))
+        lateral.columnconfigure(0, weight=1)
+        lateral.rowconfigure(0, weight=1)
+        self.lista_areas = tk.Listbox(
+            lateral, width=30, height=8, selectmode=tk.BROWSE, exportselection=False, relief="flat",
+            borderwidth=0, highlightthickness=1, highlightbackground=self.SUPERFICIE, highlightcolor=self.ACENTO,
+            bg=self.SUPERFICIE, fg=self.TEXTO, selectbackground="#2B4672", selectforeground="#FFFFFF",
+            font=("Segoe UI", 10)
+        )
+        self.lista_areas.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        vertical = ttk.Scrollbar(lateral, command=self.lista_areas.yview, style="Navis.Vertical.TScrollbar")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal = ttk.Scrollbar(lateral, orient="horizontal", command=self.lista_areas.xview,
+                                   style="Navis.Horizontal.TScrollbar")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.lista_areas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.lista_areas.bind("<<ListboxSelect>>", self._mostrar_area_selecionada)
+
+        self.conteudo_area = tk.Frame(self.painel_areas, bg=self.SUPERFICIE, highlightbackground=self.BORDA,
+                                     highlightthickness=1)
+        self.conteudo_area.pack(side="left", fill="both", expand=True)
+        self.detalhes_area = None
+        self.numero_area_exibida = None
+
     def _montar_areas(self):
         quantidade = self.sessao.get('quantidade_areas', 0)
-        abas = self.abas_areas.tabs()
-        for aba in abas[quantidade:]:
-            self.abas_areas.forget(aba)
-            self.nametowidget(aba).destroy()
-
-        for numero in range(len(abas) + 1, quantidade + 1):
-            self._criar_aba_area(numero)
-
+        self.lista_areas.delete(0, tk.END)
         if quantidade:
-            self.abas_areas.pack(fill="both", expand=True, pady=(12, 0))
+            for numero in range(1, quantidade + 1):
+                self.lista_areas.insert(tk.END, self._nome_area(str(numero)))
+            indice = min(self.numero_area_exibida or 1, quantidade) - 1
+            self.lista_areas.selection_set(indice)
+            self.lista_areas.activate(indice)
+            self.lista_areas.see(indice)
+            self.estado_vazio.pack_forget()
+            self.painel_areas.pack(fill="both", expand=True)
+            self._mostrar_area_selecionada()
         else:
-            self.abas_areas.pack_forget()
-            self.geometry("")
-        self.resizable(bool(quantidade), bool(quantidade))
+            if self.detalhes_area is not None:
+                self.detalhes_area.destroy()
+                self.detalhes_area = None
+            self.numero_area_exibida = None
+            self.painel_areas.pack_forget()
+            self.estado_vazio.pack(fill="x")
 
-    def _criar_aba_area(self, numero):
-        area = str(numero)
-        aba = ttk.Frame(self.abas_areas, padding=10)
-        self.abas_areas.add(aba, text=self._nome_area(area))
+    def _mostrar_area_selecionada(self, evento=None):
+        selecionadas = self.lista_areas.curselection()
+        if not selecionadas:
+            return
+        numero = selecionadas[0] + 1
+        if numero != self.numero_area_exibida:
+            if self.detalhes_area is not None:
+                self.detalhes_area.destroy()
+            self.detalhes_area = self._criar_detalhes_area(str(numero))
+            self.detalhes_area.place(relwidth=1, relheight=1)
+            self.numero_area_exibida = numero
 
-        painel = ttk.Frame(aba)
+    def _criar_detalhes_area(self, area):
+        aba = tk.Frame(self.conteudo_area, bg=self.SUPERFICIE, padx=16, pady=12)
+        cabecalho = tk.Frame(aba, bg=self.SUPERFICIE)
+        cabecalho.pack(fill="x", pady=(0, 9))
+        titulo = ttk.Label(cabecalho, text=self._nome_area(area), style="Navis.Card.TLabel")
+        ttk.Button(
+            cabecalho, text="Renomear área", style="Navis.TButton",
+            command=lambda: self._renomear_area(area, titulo)
+        ).pack(side="right")
+        titulo.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._criar_seletor_nwf(aba, area=area)
+
+        acoes = tk.Frame(aba, bg=self.SUPERFICIE)
+        acoes.pack(fill="x", pady=(14, 8))
+        ttk.Label(acoes, text="Pastas mapeadas", style="Navis.Card.TLabel").pack(side="left")
+        total = ttk.Label(acoes, style="Navis.CardMuted.TLabel")
+        total.pack(side="left", padx=(8, 0))
+
+        painel = tk.Frame(aba, bg=self.CAMPO, highlightbackground=self.BORDA, highlightthickness=1)
         painel.pack(fill="both", expand=True)
         painel.columnconfigure(0, weight=1)
         painel.rowconfigure(0, weight=1)
-        lista = tk.Listbox(painel, width=62, height=8, selectmode=tk.EXTENDED, exportselection=False)
-        lista.grid(row=0, column=0, sticky="nsew")
-        vertical = ttk.Scrollbar(painel, orient="vertical", command=lista.yview)
+        lista = tk.Listbox(
+            painel, width=60, height=6, selectmode=tk.EXTENDED, exportselection=False, relief="flat",
+            borderwidth=0, highlightthickness=1, highlightbackground=self.CAMPO, highlightcolor=self.ACENTO,
+            bg=self.CAMPO, fg=self.TEXTO, selectbackground="#2B4672", selectforeground="#FFFFFF",
+            font=("Segoe UI", 10)
+        )
+        lista.grid(row=0, column=0, sticky="nsew", padx=8, pady=6)
+        vertical = ttk.Scrollbar(painel, orient="vertical", command=lista.yview, style="Navis.Vertical.TScrollbar")
         vertical.grid(row=0, column=1, sticky="ns")
-        horizontal = ttk.Scrollbar(painel, orient="horizontal", command=lista.xview)
+        horizontal = ttk.Scrollbar(painel, orient="horizontal", command=lista.xview, style="Navis.Horizontal.TScrollbar")
         horizontal.grid(row=1, column=0, sticky="ew")
-        lista.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+
+        def atualizar_barra(barra, inicio, fim):
+            barra.set(inicio, fim)
+            if float(inicio) == 0 and float(fim) == 1:
+                barra.grid_remove()
+            else:
+                barra.grid()
+
+        lista.configure(
+            yscrollcommand=lambda inicio, fim: atualizar_barra(vertical, inicio, fim),
+            xscrollcommand=lambda inicio, fim: atualizar_barra(horizontal, inicio, fim)
+        )
+        vazio = tk.Label(painel, bg=self.CAMPO, fg=self.TEXTO_SECUNDARIO,
+                         text="Use Adicionar pasta para mapear esta área.", font=("Segoe UI", 10))
 
         pastas = self.sessao.get('pastas_navis_por_area', {}).get(area, [])
         if pastas:
             lista.insert(tk.END, *pastas)
 
-        botoes = ttk.Frame(aba)
-        botoes.pack(fill="x", pady=(8, 0))
+        def atualizar_lista(event=None):
+            total.configure(text=str(lista.size()))
+            remover.state(["!disabled"] if lista.curselection() else ["disabled"])
+            if lista.size():
+                vazio.place_forget()
+            else:
+                vazio.place(in_=lista, relx=0.5, rely=0.5, anchor="center")
+
+        def adicionar_pasta():
+            self._adicionar_pasta_area(area, lista)
+            atualizar_lista()
+
+        def remover_pastas():
+            self._remover_pastas_area(area, lista)
+            atualizar_lista()
+
         ttk.Button(
-            botoes, text="Adicionar pasta", command=lambda: self._adicionar_pasta_area(area, lista)
-        ).pack(side="left")
-        ttk.Button(
-            botoes, text="Remover selecionadas", command=lambda: self._remover_pastas_area(area, lista)
-        ).pack(side="left", padx=(8, 0))
-        ttk.Button(
-            botoes, text="Renomear área", command=lambda: self._renomear_area(area, aba)
+            acoes, text="Adicionar pasta", style="Navis.TButton", command=adicionar_pasta
         ).pack(side="right")
+        remover = ttk.Button(acoes, text="Remover selecionadas", style="Navis.TButton", command=remover_pastas)
+        remover.pack(side="right", padx=(0, 8))
+        lista.bind("<<ListboxSelect>>", atualizar_lista)
+        atualizar_lista()
+        return aba
+
+    def _criar_seletor_nwf(self, parent, *, area=None):
+        if area is None:
+            titulo, rotulo = "Modelo geral da sessão", "Mapear NWF geral"
+            cartao = tk.Frame(parent, bg=self.SUPERFICIE, highlightbackground=self.BORDA, highlightthickness=1,
+                              padx=16, pady=12)
+            cartao.pack(fill="x")
+        else:
+            titulo, rotulo = "Modelo da área", "Mapear NWF de Área"
+            cartao = parent
+
+        ttk.Label(cartao, text=titulo, style="Navis.Card.TLabel").pack(anchor="w")
+        linha = tk.Frame(cartao, bg=self.SUPERFICIE)
+        linha.pack(fill="x", pady=(6, 0))
+        caminho = self._caminho_nwf(area)
+        caminho_exibido = tk.StringVar(master=linha, value=caminho or "Nenhum arquivo selecionado")
+        ttk.Button(
+            linha, text=rotulo, style="Navis.TButton", command=lambda: self._mapear_nwf(caminho_exibido, area)
+        ).pack(side="right")
+        ttk.Entry(
+            linha, textvariable=caminho_exibido, state="readonly", style="Navis.TEntry", width=28,
+            font=("Segoe UI", 10)
+        ).pack(
+            side="left", fill="x", expand=True, padx=(0, 8)
+        )
+
+    def _caminho_nwf(self, area):
+        if area is None:
+            return self.sessao.get('nwf_geral', '')
+        return self.sessao.get('nwf_por_area', {}).get(area, '')
+
+    def _mapear_nwf(self, caminho_exibido, area):
+        atual = self._caminho_nwf(area)
+        titulo = "Selecionar NWF geral" if area is None else f"Selecionar NWF para {self._nome_area(area)}"
+        caminho = filedialog.askopenfilename(
+            parent=self, title=titulo, filetypes=[("Navisworks NWF", "*.nwf")],
+            initialdir=os.path.dirname(atual) or None, initialfile=os.path.basename(atual) or None
+        )
+        if not caminho:
+            return
+        if os.path.splitext(caminho)[1].lower() != '.nwf':
+            messagebox.showwarning(titulo, "Selecione um arquivo com extensão .nwf.", parent=self)
+            return
+
+        caminho = os.path.normpath(caminho)
+        if area is None:
+            self.sessao['nwf_geral'] = caminho
+        else:
+            self.sessao.setdefault('nwf_por_area', {})[area] = caminho
+        salvar_config(self.config_atlas)
+        caminho_exibido.set(caminho)
+        if area is not None:
+            self._mostrar_modelo_abertura()
 
     def _nome_area(self, area):
         return self.sessao.get('nomes_areas_navis', {}).get(area, f"Área {area}")
 
-    def _renomear_area(self, area, aba):
+    def _renomear_area(self, area, titulo):
         nome_atual = self._nome_area(area)
         nome = simpledialog.askstring("Renomear área", "Nome da área", initialvalue=nome_atual, parent=self)
         self.grab_set()
@@ -126,7 +596,14 @@ class JanelaProcessoNavis(tk.Toplevel):
 
         self.sessao.setdefault('nomes_areas_navis', {})[area] = nome
         salvar_config(self.config_atlas)
-        self.abas_areas.tab(aba, text=nome)
+        indice = int(area) - 1
+        self.lista_areas.delete(indice)
+        self.lista_areas.insert(indice, nome)
+        self.lista_areas.selection_set(indice)
+        self.lista_areas.activate(indice)
+        self.lista_areas.see(indice)
+        titulo.configure(text=nome)
+        self._mostrar_modelo_abertura()
 
     def _adicionar_pasta_area(self, area, lista):
         nome_area = self._nome_area(area)
@@ -432,6 +909,11 @@ class JanelaGerenciarSessoes(tk.Toplevel):
                 pasta["pasta_saida"] = self._normalizar_user_export_path(pasta.get("pasta_saida"))
         for pastas in sessao_exportada.get("pastas_navis_por_area", {}).values():
             pastas[:] = [self._normalizar_user_export_path(pasta) for pasta in pastas]
+        if "nwf_geral" in sessao_exportada:
+            sessao_exportada["nwf_geral"] = self._normalizar_user_export_path(sessao_exportada["nwf_geral"])
+        nwf_por_area = sessao_exportada.get("nwf_por_area", {})
+        for area, caminho in nwf_por_area.items():
+            nwf_por_area[area] = self._normalizar_user_export_path(caminho)
         return sessao_exportada
 
     def _validar_pastas_importadas(self, pastas):
@@ -473,6 +955,11 @@ class JanelaGerenciarSessoes(tk.Toplevel):
                 raise ValueError(f"A Área {area} deve conter uma lista de caminhos de pasta.")
             validado[area] = [self._resolver_user_import_path(pasta) for pasta in pastas]
         return validado
+
+    def _validar_nwf_importado(self, caminho):
+        if not isinstance(caminho, str) or os.path.splitext(caminho)[1].lower() != '.nwf':
+            raise ValueError("O mapeamento NWF deve apontar para um arquivo com extensão .nwf.")
+        return self._resolver_user_import_path(caminho)
 
     def _exportar_sessao(self):
         nome_sessao = self._obter_sessao_selecionada("exportar")
@@ -537,6 +1024,11 @@ class JanelaGerenciarSessoes(tk.Toplevel):
                 not isinstance(nome, str) or not nome.strip() for nome in nomes_areas.values()
             ):
                 raise ValueError("Os nomes das áreas Navis devem ser textos preenchidos.")
+            nwf_por_area = sessao.get("nwf_por_area", {})
+            if not isinstance(nwf_por_area, dict):
+                raise ValueError("O mapeamento NWF de área deve agrupar os arquivos por área.")
+            nwf_por_area = {area: self._validar_nwf_importado(caminho) for area, caminho in nwf_por_area.items()}
+            nwf_geral = self._validar_nwf_importado(sessao["nwf_geral"]) if "nwf_geral" in sessao else None
             if not nome_sessao:
                 nome_sessao = "Sessao importada"
 
@@ -564,6 +1056,10 @@ class JanelaGerenciarSessoes(tk.Toplevel):
                 sessao_importada["pastas_navis_por_area"] = pastas_navis
             if nomes_areas:
                 sessao_importada["nomes_areas_navis"] = nomes_areas
+            if nwf_por_area:
+                sessao_importada["nwf_por_area"] = nwf_por_area
+            if nwf_geral:
+                sessao_importada["nwf_geral"] = nwf_geral
             self.config['sessoes'][nome_final] = sessao_importada
             self.config['sessao_ativa'] = nome_final
             self.sessao_modificada = True

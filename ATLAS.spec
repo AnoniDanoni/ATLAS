@@ -5,7 +5,7 @@ a = Analysis(
     ['ATLAS.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('NavisworksBridge.cs', '.'), ('NavisworksSelectionTree.cs', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
