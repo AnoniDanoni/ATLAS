@@ -1,14 +1,60 @@
-"""Abertura de modelos pela API Automation do Navisworks Manage 2024."""
+"""Integração com a instalação selecionada do Navisworks."""
 
 import atexit
 import os
 import subprocess
+import winreg
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 
 from core import DIRETORIO_ATLAS
+
+
+@dataclass(frozen=True)
+class InstalacaoNavisworks:
+    nome: str
+    ano: int
+    pasta: Path
+
+
+def listar_instalacoes_navisworks():
+    instalacoes = {}
+
+    def registrar(produto, ano, pasta):
+        arquivos = ('Roamer.exe', 'Autodesk.Navisworks.Automation.dll', 'Autodesk.Navisworks.Api.dll')
+        if all((pasta / arquivo).is_file() for arquivo in arquivos):
+            nome = f'{produto} {ano}'
+            instalacoes.setdefault(nome, InstalacaoNavisworks(nome, ano, pasta.resolve()))
+
+    for produto in ('Navisworks Manage', 'Navisworks Simulate'):
+        registro = rf'SOFTWARE\Autodesk\{produto}'
+        acesso = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, registro, 0, acesso) as chave:
+                for indice in range(winreg.QueryInfoKey(chave)[0]):
+                    versao = winreg.EnumKey(chave, indice)
+                    principal = versao.partition('.')[0]
+                    if principal.isdecimal():
+                        try:
+                            with winreg.OpenKey(chave, rf'{versao}\Location', 0, acesso) as local:
+                                pasta, _ = winreg.QueryValueEx(local, 'Path')
+                        except OSError:
+                            continue
+                        if pasta:
+                            registrar(produto, int(principal) + 2003, Path(pasta))
+        except OSError:
+            pass
+
+        for raiz in filter(None, (os.getenv('ProgramW6432'), os.getenv('ProgramFiles'))):
+            for pasta in Path(raiz, 'Autodesk').glob(f'{produto} *'):
+                ano = pasta.name.removeprefix(f'{produto} ')
+                if len(ano) == 4 and ano.isdecimal():
+                    registrar(produto, int(ano), pasta)
+
+    return sorted(instalacoes.values(), key=lambda item: (-item.ano, item.nome))
 
 
 def _executar(comando, pasta, mensagem):
@@ -41,21 +87,17 @@ def _obter_plugin_selection_tree(comando_compilacao, fonte, api):
     return plugin
 
 
-def _iniciar_ponte(pasta, lista_nwc):
-    raizes = (os.getenv('ProgramW6432'), os.getenv('ProgramFiles'))
-    for raiz in filter(None, raizes):
-        dll = Path(raiz, 'Autodesk', 'Navisworks Manage 2024', 'Autodesk.Navisworks.Automation.dll')
-        if dll.is_file():
-            break
-    else:
-        raise FileNotFoundError('A API Automation do Navisworks Manage 2024 não foi encontrada.')
-
+def _iniciar_ponte(pasta, lista_nwc, instalacao):
+    dll = instalacao.pasta / 'Autodesk.Navisworks.Automation.dll'
     fonte = Path(__file__).with_name('NavisworksBridge.cs')
     fonte_plugin = fonte.with_name('NavisworksSelectionTree.cs')
     api = dll.with_name('Autodesk.Navisworks.Api.dll')
     compilador = Path(os.environ['SystemRoot'], 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
     comando_compilacao = [str(compilador), '/nologo', '/utf8output', '/platform:x64']
-    plugin = _obter_plugin_selection_tree(comando_compilacao, fonte_plugin, api)
+    opcoes_plugin = comando_compilacao.copy()
+    if instalacao.ano >= 2026:
+        opcoes_plugin.append('/define:NWD_EXPORT_OPTIONS')
+    plugin = _obter_plugin_selection_tree(opcoes_plugin, fonte_plugin, api)
     ponte = Path(pasta, 'NavisworksBridge.exe')
     _executar(
         [*comando_compilacao, f'/reference:{dll}', f'/out:{ponte}', str(fonte)],
@@ -71,7 +113,8 @@ def _iniciar_ponte(pasta, lista_nwc):
 class SessaoNavisworks:
     """Usa a mesma instância do Navisworks enquanto o ATLAS percorre as áreas."""
 
-    def __init__(self):
+    def __init__(self, instalacao):
+        self._instalacao = instalacao
         self._temporarios = None
         self._processo = None
         self._fechamento = Lock()
@@ -89,7 +132,7 @@ class SessaoNavisworks:
         pasta = self._temporarios.name
         lista_nwc = Path(pasta, 'nwcs.txt')
         if self._processo is None:
-            self._processo = _iniciar_ponte(pasta, lista_nwc)
+            self._processo = _iniciar_ponte(pasta, lista_nwc, self._instalacao)
 
         lista_nwc.unlink(missing_ok=True)
         self._enviar_comando('OPEN', modelo)
@@ -115,6 +158,17 @@ class SessaoNavisworks:
             temporario = Path(pasta, destino.name)
             self._enviar_comando('PUBLISH', modelo, temporario)
             temporario.replace(destino)
+
+    def atualizar_nwf_geral(self, caminho):
+        modelo = Path(caminho).absolute()
+        if modelo.suffix.lower() != '.nwf':
+            raise ValueError('O modelo geral precisa ter extensão .nwf.')
+        if not modelo.is_file():
+            raise FileNotFoundError(f'NWF geral não encontrado:\n{modelo}')
+
+        # Ao abrir o NWF, o Navisworks recarrega as referências modificadas.
+        self._enviar_comando('UPDATE_GENERAL', modelo)
+        return str(modelo)
 
     def _enviar_comando(self, comando, *caminhos):
         if self._processo is None:

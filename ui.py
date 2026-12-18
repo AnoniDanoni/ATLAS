@@ -13,8 +13,229 @@ from queue import Empty, Queue
 from core import (
     salvar_config, obter_pastas_sessao, atualizar_pastas_sessao
 )
-from navisworks import SessaoNavisworks
+from navisworks import SessaoNavisworks, listar_instalacoes_navisworks
 from revit import ACOES_CLOVEN, ESCOPO_ATUALIZACAO
+
+
+class TransferenciaSessoes:
+    def __init__(self, parent, config):
+        self.parent = parent
+        self.config = config
+
+    def _nome_arquivo_sessao(self, nome_sessao):
+        seguro = "".join(c if c.isalnum() or c in (" ", "-", "_") else "_" for c in nome_sessao).strip()
+        return f"atlas_sessao_{seguro or 'sessao'}.json"
+
+    def _normalizar_user_export_path(self, caminho):
+        if not isinstance(caminho, str):
+            return caminho
+
+        userprofile = os.path.normpath(os.environ.get("USERPROFILE", ""))
+        caminho_norm = os.path.normpath(caminho)
+        if userprofile and caminho_norm.lower() == userprofile.lower():
+            return "%USERPROFILE%"
+        if userprofile and caminho_norm.lower().startswith(userprofile.lower() + os.sep):
+            return "%USERPROFILE%" + caminho_norm[len(userprofile):]
+
+        return caminho
+
+    def _resolver_user_import_path(self, caminho):
+        if not isinstance(caminho, str):
+            return caminho
+
+        userprofile = os.path.normpath(os.environ.get("USERPROFILE", ""))
+        if not userprofile:
+            return caminho
+
+        caminho_norm = os.path.normpath(caminho)
+        if caminho_norm.upper() == "%USERPROFILE%":
+            return userprofile
+
+        marcador = "%USERPROFILE%" + os.sep
+        if caminho_norm.upper().startswith(marcador.upper()):
+            restante = caminho_norm[len("%USERPROFILE%"):].lstrip("\\/")
+            return os.path.join(userprofile, restante)
+
+        partes = caminho_norm.split(os.sep)
+        if len(partes) >= 3 and partes[0].lower().endswith(":") and partes[1].lower() == "users":
+            return os.path.join(userprofile, *partes[3:])
+
+        return caminho
+
+    def _normalizar_sessao_exportada(self, sessao):
+        sessao_exportada = copy.deepcopy(sessao)
+        for pasta in sessao_exportada.get("pastas", []):
+            pasta["caminho"] = self._normalizar_user_export_path(pasta.get("caminho"))
+            if pasta.get("pasta_saida"):
+                pasta["pasta_saida"] = self._normalizar_user_export_path(pasta.get("pasta_saida"))
+        for pastas in sessao_exportada.get("pastas_navis_por_area", {}).values():
+            pastas[:] = [self._normalizar_user_export_path(pasta) for pasta in pastas]
+        for chave in ("nwf_geral", "nwd_geral"):
+            if chave in sessao_exportada:
+                sessao_exportada[chave] = self._normalizar_user_export_path(sessao_exportada[chave])
+        for chave in ("nwf_por_area", "nwd_por_area"):
+            arquivos = sessao_exportada.get(chave, {})
+            for area, caminho in arquivos.items():
+                arquivos[area] = self._normalizar_user_export_path(caminho)
+        return sessao_exportada
+
+    def _validar_pastas_importadas(self, pastas):
+        if not isinstance(pastas, list):
+            raise ValueError("A sessão importada nao possui uma lista de pastas valida.")
+
+        pastas_validas = []
+        for idx, pasta in enumerate(pastas, start=1):
+            if not isinstance(pasta, dict):
+                raise ValueError(f"Pasta #{idx} inválida no arquivo importado.")
+
+            caminho = self._resolver_user_import_path(pasta.get("caminho"))
+            entrada = pasta.get("entrada")
+            saida = pasta.get("saida")
+            if not caminho or not entrada or not saida:
+                raise ValueError(f"Pasta #{idx} esta sem caminho, entrada ou saida.")
+
+            pasta_validada = {
+                "caminho": caminho,
+                "entrada": entrada,
+                "saida": saida
+            }
+            if pasta.get("pasta_saida"):
+                pasta_validada["pasta_saida"] = self._resolver_user_import_path(pasta["pasta_saida"])
+
+            pastas_validas.append(pasta_validada)
+
+        return pastas_validas
+
+    def _validar_pastas_navis_importadas(self, mapeamento):
+        if not isinstance(mapeamento, dict):
+            raise ValueError("O mapeamento Navis deve agrupar as pastas por área.")
+
+        validado = {}
+        for area, pastas in mapeamento.items():
+            if not area.isascii() or not area.isdecimal() or area.startswith("0"):
+                raise ValueError(f"Área inválida no mapeamento Navis: {area}.")
+            if not isinstance(pastas, list) or any(not isinstance(pasta, str) or not pasta.strip() for pasta in pastas):
+                raise ValueError(f"A Área {area} deve conter uma lista de caminhos de pasta.")
+            validado[area] = [self._resolver_user_import_path(pasta) for pasta in pastas]
+        return validado
+
+    def _validar_arquivo_navis_importado(self, caminho, extensao):
+        if not isinstance(caminho, str) or os.path.splitext(caminho)[1].lower() != extensao:
+            raise ValueError(f"O mapeamento Navis deve apontar para um arquivo com extensão {extensao}.")
+        return self._resolver_user_import_path(caminho)
+
+    def exportar(self, nome_sessao):
+        destino = filedialog.asksaveasfilename(
+            parent=self.parent,
+            title="Exportar sessao do ATLAS",
+            defaultextension=".json",
+            filetypes=[("Sessao ATLAS", "*.json"), ("Todos os arquivos", "*.*")],
+            initialfile=self._nome_arquivo_sessao(nome_sessao)
+        )
+        if not destino:
+            return
+
+        dados = {
+            "atlas_session_export": 1,
+            "nome_sessao": nome_sessao,
+            "exportado_em": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+            "sessao": self._normalizar_sessao_exportada(self.config['sessoes'][nome_sessao])
+        }
+
+        try:
+            with open(destino, "w", encoding="utf-8") as f:
+                json.dump(dados, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            messagebox.showerror("Erro", f"Nao foi possivel exportar a sessao:\n{e}", parent=self.parent)
+            return
+
+        messagebox.showinfo("Sucesso", f"Sessao '{nome_sessao}' exportada com sucesso!", parent=self.parent)
+
+    def importar(self):
+        origem = filedialog.askopenfilename(
+            parent=self.parent,
+            title="Importar sessao do ATLAS",
+            filetypes=[("Sessao ATLAS", "*.json"), ("Todos os arquivos", "*.*")]
+        )
+        if not origem:
+            return
+
+        try:
+            with open(origem, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+
+            if dados.get("atlas_session_export") == 1:
+                nome_sessao = str(dados.get("nome_sessao") or "Sessao importada").strip()
+                sessao = dados.get("sessao", {})
+            elif "sessoes" in dados:
+                nome_sessao = str(dados.get("sessao_ativa") or next(iter(dados["sessoes"]))).strip()
+                sessao = dados["sessoes"][nome_sessao]
+            else:
+                raise ValueError("Arquivo nao parece ser uma sessao exportada pelo ATLAS.")
+
+            pastas = self._validar_pastas_importadas(sessao.get("pastas", []))
+            quantidade_areas = sessao.get("quantidade_areas")
+            if "quantidade_areas" in sessao and (type(quantidade_areas) is not int or quantidade_areas < 0):
+                raise ValueError("A quantidade de áreas deve ser um inteiro maior ou igual a zero.")
+            pastas_navis = self._validar_pastas_navis_importadas(sessao.get("pastas_navis_por_area", {}))
+            nomes_areas = sessao.get("nomes_areas_navis", {})
+            if not isinstance(nomes_areas, dict) or any(
+                not isinstance(nome, str) or not nome.strip() for nome in nomes_areas.values()
+            ):
+                raise ValueError("Os nomes das áreas Navis devem ser textos preenchidos.")
+            arquivos_por_area = {}
+            for chave, extensao in (("nwf_por_area", ".nwf"), ("nwd_por_area", ".nwd")):
+                arquivos = sessao.get(chave, {})
+                if not isinstance(arquivos, dict):
+                    raise ValueError(f"O mapeamento {extensao} deve agrupar os arquivos por área.")
+                if arquivos:
+                    arquivos_por_area[chave] = {
+                        area: self._validar_arquivo_navis_importado(caminho, extensao) for area, caminho in arquivos.items()
+                    }
+            arquivos_gerais = {
+                chave: self._validar_arquivo_navis_importado(sessao[chave], extensao)
+                for chave, extensao in (("nwf_geral", ".nwf"), ("nwd_geral", ".nwd")) if chave in sessao
+            }
+            if not nome_sessao:
+                nome_sessao = "Sessao importada"
+
+            nome_final = nome_sessao
+            if nome_final in self.config['sessoes']:
+                substituir = messagebox.askyesno(
+                    "Sessao existente",
+                    f"Ja existe uma sessao chamada '{nome_final}'.\n\nDeseja substituir?",
+                    parent=self.parent
+                )
+                if not substituir:
+                    base = nome_final
+                    contador = 2
+                    while nome_final in self.config['sessoes']:
+                        nome_final = f"{base} ({contador})"
+                        contador += 1
+
+            sessao_importada = {
+                "data_criacao": sessao.get("data_criacao", datetime.now().strftime("%d/%m/%Y %H:%M:%S")),
+                "ultima_modificacao": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+                "pastas": pastas
+            }
+            if quantidade_areas is not None:
+                sessao_importada["quantidade_areas"] = quantidade_areas
+            if pastas_navis:
+                sessao_importada["pastas_navis_por_area"] = pastas_navis
+            if nomes_areas:
+                sessao_importada["nomes_areas_navis"] = nomes_areas
+            sessao_importada.update(arquivos_por_area)
+            sessao_importada.update(arquivos_gerais)
+            self.config['sessoes'][nome_final] = sessao_importada
+            self.config['sessao_ativa'] = nome_final
+            salvar_config(self.config)
+
+        except Exception as e:
+            messagebox.showerror("Erro", f"Nao foi possivel importar a sessao:\n{e}", parent=self.parent)
+            return
+
+        messagebox.showinfo("Sucesso", f"Sessao importada como '{nome_final}'.", parent=self.parent)
+        return nome_final
 
 
 class JanelaProcessoNavis(tk.Toplevel):
@@ -32,8 +253,10 @@ class JanelaProcessoNavis(tk.Toplevel):
         self.transient(parent)
         self.configure(bg=self.FUNDO)
         self.config_atlas = config
+        self.nome_sessao = nome_sessao
         self.sessao = config['sessoes'][nome_sessao]
         self.areas_habilitadas = None
+        self.instalacao_navis_selecionada = None
         self._configurar_estilos()
 
         conteudo = tk.Frame(self, bg=self.FUNDO, padx=24, pady=22)
@@ -50,9 +273,12 @@ class JanelaProcessoNavis(tk.Toplevel):
             linha_areas, text="Áreas", style="Navis.TButton", command=self._informar_areas
         ).pack(side="right")
         ttk.Button(
-            linha_areas, text="Carregar NWF de áreas", style="Navis.TButton", command=self._selecionar_nwfs
+            linha_areas, text="Exportar set", style="Navis.TButton", command=self._exportar_set
         ).pack(side="right", padx=(0, 8))
-
+        self.botao_importar_set = ttk.Button(
+            linha_areas, text="Importar set", style="Navis.TButton", command=self._importar_set
+        )
+        self.botao_importar_set.pack(side="right", padx=(0, 8))
         self._criar_navegacao_areas(conteudo)
         self.estado_vazio = ttk.Label(
             conteudo, text="Defina a quantidade de áreas para começar o mapeamento.",
@@ -68,6 +294,18 @@ class JanelaProcessoNavis(tk.Toplevel):
         self.bind("<Escape>", lambda evento: self.destroy())
         self.grab_set()
 
+    def _exportar_set(self):
+        TransferenciaSessoes(self, self.config_atlas).exportar(self.nome_sessao)
+
+    def _importar_set(self):
+        nome_sessao = TransferenciaSessoes(self, self.config_atlas).importar()
+        if nome_sessao:
+            app = self.master
+            app.sessao_atual = nome_sessao
+            app.carregar_sessao_ativa()
+            self.destroy()
+            app._abrir_processo_navis()
+
     def _configurar_estilos(self):
         estilo = ttk.Style(self)
         fonte = ("Segoe UI", 10)
@@ -78,6 +316,11 @@ class JanelaProcessoNavis(tk.Toplevel):
                          font=("Segoe UI", 11, "bold"))
         estilo.configure("Navis.CardMuted.TLabel", background=self.SUPERFICIE, foreground=self.TEXTO_SECUNDARIO,
                          font=fonte)
+        estilo.configure("Navis.Area.TCheckbutton", background=self.SUPERFICIE, foreground=self.TEXTO,
+                         font=("Segoe UI", 10, "bold"), indicatorbackground=self.CAMPO,
+                         indicatorforeground="#FFFFFF", bordercolor=self.ACENTO, focuscolor=self.ACENTO)
+        estilo.map("Navis.Area.TCheckbutton", background=[("active", self.SUPERFICIE)],
+                   indicatorbackground=[("selected", "#3466D4"), ("!selected", self.CAMPO)])
 
         estilo.configure("Navis.TButton", background="#28364C", foreground=self.TEXTO, bordercolor=self.BORDA,
                          lightcolor="#28364C", darkcolor="#28364C", focuscolor=self.ACENTO,
@@ -97,6 +340,10 @@ class JanelaProcessoNavis(tk.Toplevel):
                          bordercolor=self.BORDA, lightcolor=self.CAMPO, darkcolor=self.CAMPO, padding=(10, 7))
         estilo.map("Navis.TEntry", fieldbackground=[("readonly", self.CAMPO)],
                    foreground=[("readonly", self.TEXTO)], bordercolor=[("focus", self.ACENTO)])
+        estilo.configure("Navis.TCombobox", arrowcolor=self.TEXTO, background="#28364C",
+                         bordercolor=self.BORDA, padding=(8, 5))
+        estilo.map("Navis.TCombobox", fieldbackground=[("readonly", self.CAMPO)],
+                   foreground=[("readonly", self.TEXTO)], bordercolor=[("focus", self.ACENTO)])
         for eixo in ("Vertical", "Horizontal"):
             nome = f"Navis.{eixo}.TScrollbar"
             estilo.configure(nome, background="#40516C", troughcolor=self.CAMPO, bordercolor=self.CAMPO,
@@ -113,7 +360,7 @@ class JanelaProcessoNavis(tk.Toplevel):
         acoes = tk.Frame(conteudo, bg="#192235")
         acoes.pack(side="right", padx=(16, 0))
         self.botao_abrir_navis = ttk.Button(
-            acoes, text="Abrir no Navisworks 2024", style="Navis.Primary.TButton", command=self._abrir_nwfs_habilitados
+            acoes, text="Abrir no Navisworks", style="Navis.Primary.TButton", command=self._selecionar_nwfs
         )
         self.botao_abrir_navis.pack(anchor="e")
         self.label_modelo_abertura = tk.Label(
@@ -136,36 +383,337 @@ class JanelaProcessoNavis(tk.Toplevel):
 
     def _mostrar_modelo_abertura(self):
         mapeados = self._nwfs_mapeados()
-        habilitados = [area for area, _ in mapeados if self._area_habilitada(area)]
-        if habilitados:
-            texto = self._nome_area(habilitados[0])
-            if len(habilitados) > 1:
-                texto += f" · {len(habilitados)} NWF selecionados"
+        quantidade = sum(self._area_habilitada(area) for area, _ in mapeados)
+        if quantidade:
+            status = "selecionado" if quantidade == 1 else "selecionados"
+            texto = f"{quantidade} NWF {status}"
         else:
             texto = "Nenhum NWF selecionado" if mapeados else "Mapeie um NWF de área"
         self.label_modelo_abertura.configure(text=texto)
 
     def _selecionar_nwfs(self):
-        titulo = "Carregar NWF de áreas"
+        titulo = "Selecionar áreas para abrir"
         mapeados = self._nwfs_mapeados()
         if not mapeados:
             messagebox.showinfo(titulo, "Mapeie o NWF de pelo menos uma área.", parent=self)
+            return
+        instalacoes = listar_instalacoes_navisworks()
+        if not instalacoes:
+            messagebox.showinfo(titulo, "Nenhuma instalação do Navisworks Manage ou Simulate com a API Automation foi encontrada.", parent=self)
             return
 
         janela = tk.Toplevel(self, bg=self.FUNDO)
         janela.title(titulo)
         janela.transient(self)
-        quadro = tk.Frame(janela, bg=self.FUNDO, padx=14, pady=14)
+        largura = min(690, self.winfo_screenwidth() - 48)
+        altura = min(382 + 102 * len(mapeados), 720, self.winfo_screenheight() - 90)
+        janela.geometry(f"{largura}x{altura}")
+        janela.minsize(min(430, largura), min(435, altura))
+
+        quadro = tk.Frame(janela, bg=self.FUNDO, padx=20, pady=18)
+        quadro.pack(fill="both", expand=True)
+        ttk.Label(quadro, text="Quais áreas você quer abrir?", style="Navis.Section.TLabel").pack(anchor="w")
+        ttk.Label(quadro, text="Os NWDs existentes nos destinos escolhidos serão substituídos.",
+                  style="Navis.Muted.TLabel").pack(anchor="w", pady=(4, 0))
+
+        linha_versao = tk.Frame(quadro, bg=self.FUNDO)
+        linha_versao.pack(fill="x", pady=(12, 0))
+        ttk.Label(linha_versao, text="Instalação do Navisworks", style="Navis.Muted.TLabel").pack(side="left", padx=(0, 12))
+        versao = ttk.Combobox(linha_versao, values=[item.nome for item in instalacoes], state="readonly",
+                             style="Navis.TCombobox", width=25)
+        versao.pack(side="left", fill="x", expand=True)
+        indice_anterior = next((i for i, item in enumerate(instalacoes) if item == self.instalacao_navis_selecionada), 0)
+        versao.current(indice_anterior)
+
+        barra = tk.Frame(quadro, bg=self.FUNDO)
+        barra.pack(fill="x", pady=(13, 9))
+        contador = ttk.Label(barra, style="Navis.Muted.TLabel")
+        contador.pack(side="left")
+        marcar_todas = ttk.Button(barra, style="Navis.TButton")
+        marcar_todas.pack(side="right")
+
+        painel = tk.Frame(quadro, bg=self.SUPERFICIE, highlightbackground=self.BORDA, highlightthickness=1)
+        painel.pack(fill="both", expand=True)
+        painel.columnconfigure(0, weight=1)
+        painel.rowconfigure(0, weight=1)
+        canvas = tk.Canvas(painel, bg=self.SUPERFICIE, highlightthickness=0, yscrollincrement=16)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        vertical = ttk.Scrollbar(painel, orient="vertical", command=canvas.yview, style="Navis.Vertical.TScrollbar")
+        vertical.grid(row=0, column=1, sticky="ns")
+        lista = tk.Frame(canvas, bg=self.SUPERFICIE)
+        lista_id = canvas.create_window(0, 0, anchor="nw", window=lista)
+        marcadas = [tk.BooleanVar(janela, value=self._area_habilitada(area)) for area, _ in mapeados]
+        destinos_salvos = self.sessao.get('nwd_por_area', {})
+        destinos = [tk.StringVar(janela, value=destinos_salvos.get(area, '')) for area, _ in mapeados]
+
+        def atualizar_selecao():
+            total = sum(marcada.get() for marcada in marcadas)
+            contador.configure(text=f"{total} de {len(marcadas)} selecionadas")
+            marcar_todas.configure(text="Desmarcar todas" if total == len(marcadas) else "Selecionar todas")
+            botao_abrir.state(["!disabled"] if total else ["disabled"])
+
+        def alternar_todas():
+            selecionar = not all(marcada.get() for marcada in marcadas)
+            for marcada in marcadas:
+                marcada.set(selecionar)
+            atualizar_selecao()
+
+        marcar_todas.configure(command=alternar_todas)
+        opcoes = list(zip(mapeados, marcadas, destinos))
+        self._montar_opcoes_nwf(canvas, lista, lista_id, vertical, opcoes, atualizar_selecao)
+
+        caminho_geral = tk.StringVar(janela, value=self._caminho_nwf(None))
+        destino_geral = tk.StringVar(janela, value=self.sessao.get('nwd_geral', ''))
+        atualizar_geral = tk.BooleanVar(janela, value=bool(caminho_geral.get()))
+        geral = tk.Frame(quadro, bg=self.SUPERFICIE, padx=12, pady=8)
+        geral.pack(fill="x", pady=(12, 0))
+        ttk.Checkbutton(geral, text="Atualizar e publicar o modelo geral após as áreas", variable=atualizar_geral,
+                        style="Navis.Area.TCheckbutton").pack(anchor="w")
+        linha_geral = tk.Frame(geral, bg=self.SUPERFICIE)
+        linha_geral.pack(fill="x", pady=(6, 0))
+
+        def escolher_geral():
+            caminho = self._escolher_arquivo_nwf(janela, "Selecionar NWF geral", caminho_geral.get())
+            if caminho:
+                caminho_geral.set(caminho)
+                atualizar_geral.set(True)
+
+        ttk.Button(linha_geral, text="Selecionar NWF geral…", style="Navis.TButton", command=escolher_geral).pack(side="right")
+        ttk.Entry(linha_geral, textvariable=caminho_geral, state="readonly", style="Navis.TEntry", width=16).pack(
+            side="left", fill="x", expand=True, padx=(0, 8)
+        )
+        linha_nwd_geral = tk.Frame(geral, bg=self.SUPERFICIE)
+        linha_nwd_geral.pack(fill="x", pady=(6, 0))
+        ttk.Button(
+            linha_nwd_geral, text="Destino NWD geral…", style="Navis.TButton",
+            command=lambda: self._escolher_destino_nwd(janela, caminho_geral.get() or "Geral.nwf", destino_geral)
+        ).pack(side="right")
+        ttk.Entry(linha_nwd_geral, textvariable=destino_geral, state="readonly", style="Navis.TEntry", width=16).pack(
+            side="left", fill="x", expand=True, padx=(0, 8)
+        )
+
+        def fechar(evento=None):
+            janela.destroy()
+            self.grab_set()
+
+        def abrir_selecionados():
+            selecionados = [(area, caminho, destino.get()) for (area, caminho), marcada, destino in opcoes if marcada.get()]
+            if not selecionados:
+                return
+            arquivos_gerais = None
+            alvos = [(self._nome_area(area), destino) for area, _, destino in selecionados]
+            if atualizar_geral.get():
+                nwf_geral = caminho_geral.get()
+                if os.path.splitext(nwf_geral)[1].lower() != '.nwf' or not os.path.isfile(nwf_geral):
+                    messagebox.showwarning(titulo, "Escolha um NWF geral válido.", parent=janela)
+                    return
+                nwd_geral = destino_geral.get()
+                arquivos_gerais = (nwf_geral, nwd_geral)
+                alvos.append(("o modelo geral", nwd_geral))
+            usados = set()
+            for nome, destino in alvos:
+                if (os.path.splitext(destino)[1].lower() != '.nwd' or os.path.isdir(destino)
+                        or not os.path.isdir(os.path.dirname(destino))):
+                    messagebox.showwarning(titulo, f"Escolha um destino NWD válido para {nome}.", parent=janela)
+                    return
+                chave = os.path.normcase(os.path.realpath(destino))
+                if chave in usados:
+                    messagebox.showwarning(titulo, f"Escolha um destino NWD diferente para {nome}.", parent=janela)
+                    return
+                usados.add(chave)
+            self.sessao.setdefault('nwd_por_area', {}).update({
+                area: destino.get() for (area, _), _, destino in opcoes if destino.get()
+            })
+            if caminho_geral.get():
+                self.sessao['nwf_geral'] = caminho_geral.get()
+                self.caminho_geral_exibido.set(caminho_geral.get())
+            if destino_geral.get():
+                self.sessao['nwd_geral'] = destino_geral.get()
+            salvar_config(self.config_atlas)
+            instalacao = instalacoes[versao.current()]
+            self.instalacao_navis_selecionada = instalacao
+            self.areas_habilitadas = {area for area, _, _ in selecionados}
+            self._mostrar_modelo_abertura()
+            fechar()
+            self._abrir_nwfs_habilitados(selecionados, instalacao, arquivos_gerais)
+
+        acoes = tk.Frame(quadro, bg=self.FUNDO)
+        acoes.pack(fill="x", pady=(14, 0))
+        botao_abrir = ttk.Button(acoes, text="Abrir e publicar", style="Navis.Primary.TButton", command=abrir_selecionados)
+        botao_abrir.pack(side="right")
+        ttk.Button(acoes, text="Cancelar", style="Navis.TButton", command=fechar).pack(side="right", padx=(0, 8))
+        atualizar_selecao()
+        janela.protocol("WM_DELETE_WINDOW", fechar)
+        janela.bind("<Escape>", fechar)
+        janela.grab_set()
+
+    def _montar_opcoes_nwf(self, canvas, lista, lista_id, vertical, opcoes, atualizar_selecao):
+        nomes_arquivos = []
+
+        def rolar(evento):
+            canvas.yview_scroll(-int(evento.delta / 120) * 3, "units")
+            return "break"
+
+        def redimensionar(evento):
+            canvas.itemconfigure(lista_id, width=evento.width)
+            for nome in nomes_arquivos:
+                nome.configure(wraplength=max(90, evento.width - 54))
+
+        def atualizar_barra(inicio, fim):
+            vertical.set(inicio, fim)
+            if float(inicio) == 0 and float(fim) == 1:
+                vertical.grid_remove()
+            elif not vertical.winfo_manager():
+                vertical.grid()
+
+        canvas.configure(yscrollcommand=atualizar_barra)
+        canvas.bind("<Configure>", redimensionar)
+        canvas.bind("<MouseWheel>", rolar)
+        lista.bind("<MouseWheel>", rolar)
+        lista.bind("<Configure>", lambda evento: canvas.configure(scrollregion=canvas.bbox(lista_id)))
+
+        for (area, caminho), marcada, destino in opcoes:
+            if nomes_arquivos:
+                tk.Frame(lista, bg=self.BORDA, height=1).pack(fill="x", padx=12)
+            linha = tk.Frame(lista, bg=self.SUPERFICIE, padx=12, pady=8)
+            linha.pack(fill="x")
+            escolha = ttk.Checkbutton(linha, text=self._nome_area(area), style="Navis.Area.TCheckbutton",
+                                       variable=marcada, command=atualizar_selecao)
+            escolha.pack(fill="x")
+            arquivo = tk.Label(linha, text=os.path.basename(caminho), bg=self.SUPERFICIE,
+                               fg=self.TEXTO_SECUNDARIO, font=("Segoe UI", 9), anchor="w", justify="left")
+            arquivo.pack(fill="x", padx=(22, 0), pady=(2, 0))
+            nomes_arquivos.append(arquivo)
+            arquivo.bind("<Button-1>", lambda evento, botao=escolha: botao.invoke())
+
+            saida = tk.Frame(linha, bg=self.SUPERFICIE)
+            saida.pack(fill="x", padx=(22, 0), pady=(6, 0))
+            procurar = ttk.Button(
+                saida, text="Destino NWD…", style="Navis.TButton",
+                command=lambda nwf=caminho, nwd=destino: self._escolher_destino_nwd(canvas.winfo_toplevel(), nwf, nwd)
+            )
+            procurar.pack(side="right")
+            campo = ttk.Entry(saida, textvariable=destino, state="readonly", style="Navis.TEntry", width=16)
+            campo.pack(side="left", fill="x", expand=True, padx=(0, 8))
+            for widget in (linha, escolha, arquivo, saida, procurar, campo):
+                widget.bind("<MouseWheel>", rolar)
+
+    def _escolher_destino_nwd(self, janela, nwf, destino):
+        inicial = destino.get() or os.path.splitext(nwf)[0] + '.nwd'
+        caminho = filedialog.asksaveasfilename(
+            parent=janela, title="Destino do NWD", initialdir=os.path.dirname(inicial),
+            initialfile=os.path.basename(inicial), defaultextension=".nwd",
+            filetypes=[("Navisworks NWD", "*.nwd")], confirmoverwrite=False,
+        )
+        if caminho:
+            if os.path.splitext(caminho)[1].lower() != '.nwd':
+                messagebox.showwarning("Destino do NWD", "Escolha um arquivo com extensão .nwd.", parent=janela)
+                return
+            destino.set(os.path.normpath(caminho))
+
+    def _abrir_nwfs_habilitados(self, selecionados, instalacao, arquivos_gerais=None):
+        pastas_por_area = self.sessao.get('pastas_navis_por_area', {})
+        mapeamentos = [
+            (self._nome_area(area), caminho, tuple(pastas_por_area.get(area, ())), destino)
+            for area, caminho, destino in selecionados
+        ]
+        titulo = "Abrir no Navisworks"
+        self.botao_importar_set.configure(state="disabled")
+        self.botao_abrir_navis.configure(state="disabled", text=f"Iniciando {instalacao.nome}…")
+        atlas = self.master
+        fila = Queue()
+        total = len(mapeamentos)
+
+        def processar():
+            sessao_navis = SessaoNavisworks(instalacao)
+            publicados = []
+            faltantes_por_area = []
+            geral_atualizado = None
+            geral_publicado = None
+            erro = None
+            try:
+                for indice, (nome, caminho, pastas, destino) in enumerate(mapeamentos, 1):
+                    etapa = "Abrir NWF"
+                    fila.put(("progresso", f"Abrindo área {indice} de {total}…"))
+                    faltantes = sessao_navis.abrir_nwf(caminho, pastas)
+                    fila.put(("aberto", None))
+                    if faltantes:
+                        faltantes_por_area.append((nome, faltantes))
+                        etapa = "Revisar NWC faltantes"
+                        decisao = Queue(maxsize=1)
+                        fila.put(("progresso", f"Aguardando revisão da área {indice} de {total}…"))
+                        fila.put(("revisar", (nome, faltantes, decisao)))
+                        if not decisao.get():
+                            erro = f"{nome} · publicação cancelada durante a revisão dos NWC faltantes."
+                            break
+
+                    etapa = "Salvar NWF"
+                    fila.put(("progresso", f"Salvando e publicando área {indice} de {total}…"))
+                    salvo = sessao_navis.salvar_nwf(caminho)
+                    etapa = "Publicar NWD"
+                    sessao_navis.publicar_nwd(salvo, destino)
+                    publicados.append((nome, destino))
+                else:
+                    if arquivos_gerais:
+                        nwf_geral, nwd_geral = arquivos_gerais
+                        nome, etapa = "Modelo geral", "Atualizar referências e salvar NWF"
+                        fila.put(("progresso", "Atualizando NWF geral…"))
+                        geral_atualizado = sessao_navis.atualizar_nwf_geral(nwf_geral)
+                        etapa = "Publicar NWD geral"
+                        fila.put(("progresso", "Publicando NWD geral…"))
+                        sessao_navis.publicar_nwd(geral_atualizado, nwd_geral)
+                        geral_publicado = nwd_geral
+            except (OSError, RuntimeError, ValueError) as falha:
+                erro = f"{nome} · {etapa}\n{falha}"
+            finally:
+                try:
+                    sessao_navis.fechar()
+                except OSError as falha:
+                    if erro is None:
+                        erro = f"Encerrar a integração\n{falha}"
+                fila.put(("fim", (publicados, faltantes_por_area, erro, geral_atualizado, geral_publicado)))
+
+        def acompanhar():
+            while True:
+                try:
+                    tipo, dados = fila.get_nowait()
+                except Empty:
+                    atlas.after(150, acompanhar)
+                    return
+
+                if tipo == "aberto":
+                    atlas.event_generate("<<oi>>", when="tail")
+                elif tipo == "revisar":
+                    self._confirmar_nwcs_faltantes(atlas.grab_current() or atlas, *dados)
+                elif tipo == "progresso":
+                    if self.winfo_exists():
+                        self.botao_abrir_navis.configure(text=dados)
+                else:
+                    if self.winfo_exists():
+                        self.botao_importar_set.configure(state="normal")
+                        self.botao_abrir_navis.configure(state="normal", text=titulo)
+                    self._mostrar_resultado_navis(atlas.grab_current() or atlas, total, *dados)
+                    return
+
+        threading.Thread(target=processar, daemon=True).start()
+        atlas.after(150, acompanhar)
+
+    def _confirmar_nwcs_faltantes(self, pai, nome, faltantes, decisao):
+        janela = tk.Toplevel(pai, bg=self.FUNDO)
+        janela.title(f"NWC faltantes · {nome}")
+        janela.transient(pai)
+        janela.attributes("-topmost", True)
+        quadro = tk.Frame(janela, bg=self.FUNDO, padx=16, pady=16)
         quadro.pack(fill="both", expand=True)
         quadro.columnconfigure(0, weight=1)
         quadro.rowconfigure(1, weight=1)
-        ttk.Label(quadro, text="Clique para marcar ou desmarcar os NWFs da sequência.",
-                  style="Navis.Muted.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Label(quadro, text="Pressione OK para salvar o NWF e publicar o NWD desta área.",
+                  style="Navis.Muted.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
         lista = tk.Listbox(
-            quadro, width=58, height=min(14, len(mapeados)), selectmode=tk.MULTIPLE, exportselection=False,
-            bg=self.CAMPO, fg=self.TEXTO, selectbackground="#2B4672", selectforeground="#FFFFFF",
-            relief="flat", font=("Segoe UI", 10)
+            quadro, width=60, height=min(14, len(faltantes)), bg=self.CAMPO, fg=self.TEXTO,
+            selectbackground="#2B4672", selectforeground="#FFFFFF", font=("Segoe UI", 10),
+            relief="flat", borderwidth=0, highlightthickness=0,
         )
         lista.grid(row=1, column=0, sticky="nsew")
         vertical = ttk.Scrollbar(quadro, orient="vertical", command=lista.yview, style="Navis.Vertical.TScrollbar")
@@ -173,199 +721,81 @@ class JanelaProcessoNavis(tk.Toplevel):
         horizontal = ttk.Scrollbar(quadro, orient="horizontal", command=lista.xview, style="Navis.Horizontal.TScrollbar")
         horizontal.grid(row=2, column=0, sticky="ew")
         lista.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-        for indice, (area, caminho) in enumerate(mapeados):
-            lista.insert(tk.END, f"{self._nome_area(area)} · {os.path.basename(caminho)}")
-            if self._area_habilitada(area):
-                lista.selection_set(indice)
-
-        def fechar(evento=None):
-            janela.destroy()
-            self.grab_set()
-
-        def aplicar():
-            self.areas_habilitadas = {mapeados[indice][0] for indice in lista.curselection()}
-            self._mostrar_modelo_abertura()
-            fechar()
-
-        acoes = tk.Frame(quadro, bg=self.FUNDO)
-        acoes.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        ttk.Button(acoes, text="Aplicar", style="Navis.Primary.TButton", command=aplicar).pack(side="right")
-        ttk.Button(acoes, text="Cancelar", style="Navis.TButton", command=fechar).pack(side="right", padx=(0, 8))
-        janela.protocol("WM_DELETE_WINDOW", fechar)
-        janela.bind("<Escape>", fechar)
-        janela.grab_set()
-        lista.focus_set()
-
-    def _abrir_nwfs_habilitados(self):
-        pastas_por_area = self.sessao.get('pastas_navis_por_area', {})
-        mapeamentos = [
-            (self._nome_area(area), caminho, tuple(pastas_por_area.get(area, ())))
-            for area, caminho in self._nwfs_mapeados() if self._area_habilitada(area)
-        ]
-        restantes = iter(mapeamentos)
-        primeiro = next(restantes, None)
-        if primeiro is None:
-            messagebox.showinfo("Abrir no Navisworks 2024", "Selecione pelo menos um NWF de área.", parent=self)
-            return
-        self._abrir_area_navis(primeiro, restantes, SessaoNavisworks())
-
-    def _abrir_area_navis(self, mapeamento, restantes, sessao_navis):
-        nome_area, caminho, pastas_area = mapeamento
-        if self.winfo_exists():
-            self.botao_abrir_navis.configure(state="disabled", text="Abrindo modelo…")
-        atlas = self.master
-        fila = Queue()
-
-        def abrir():
-            try:
-                faltantes = sessao_navis.abrir_nwf(caminho, pastas_area)
-            except (OSError, RuntimeError, ValueError) as erro:
-                fila.put((None, str(erro)))
-            else:
-                fila.put((faltantes, None))
-
-        def finalizar():
-            self._encerrar_verificacao_navis(sessao_navis)
-
-        def acompanhar():
-            try:
-                faltantes, erro = fila.get_nowait()
-            except Empty:
-                atlas.after(150, acompanhar)
-                return
-            pai = atlas.grab_current() or atlas
-            if erro is not None:
-                finalizar()
-                messagebox.showerror(f"Abrir no Navisworks 2024 · {nome_area}", erro, parent=pai)
-                return
-            atlas.event_generate("<<oi>>", when="tail")
-            proxima = next(restantes, None)
-
-            def confirmar():
-                if proxima is None:
-                    finalizar()
-                else:
-                    self._abrir_area_navis(proxima, restantes, sessao_navis)
-
-            self._mostrar_nwcs_faltantes(pai, nome_area, faltantes, confirmar, finalizar, sessao_navis, caminho)
-
-        threading.Thread(target=abrir, daemon=True).start()
-        atlas.after(150, acompanhar)
-
-    def _encerrar_verificacao_navis(self, sessao_navis):
-        threading.Thread(target=sessao_navis.fechar, daemon=True).start()
-        if self.winfo_exists():
-            self.botao_abrir_navis.configure(state="normal", text="Abrir no Navisworks 2024")
-
-    def _mostrar_nwcs_faltantes(self, pai, nome_area, nomes, confirmar, finalizar, sessao_navis, caminho_modelo):
-        janela = tk.Toplevel(pai, bg=self.FUNDO)
-        janela.title(f"NWC faltantes · {nome_area}")
-        janela.transient(pai)
-
-        quadro = tk.Frame(janela, bg=self.FUNDO)
-        quadro.pack(fill="both", expand=True, padx=12, pady=12)
-        quadro.columnconfigure(0, weight=1)
-        quadro.rowconfigure(0, weight=1)
-        if nomes:
-            lista = tk.Listbox(
-                quadro, width=max(36, min(90, max(map(len, nomes)))), height=min(16, len(nomes)),
-                bg=self.CAMPO, fg=self.TEXTO, font=("Segoe UI", 10), selectbackground="#2B4672",
-                selectforeground="#FFFFFF", relief="flat", borderwidth=0, highlightthickness=0,
-            )
-            lista.grid(row=0, column=0, sticky="nsew")
-            vertical = ttk.Scrollbar(quadro, orient="vertical", command=lista.yview, style="Navis.Vertical.TScrollbar")
-            vertical.grid(row=0, column=1, sticky="ns")
-            horizontal = ttk.Scrollbar(quadro, orient="horizontal", command=lista.xview, style="Navis.Horizontal.TScrollbar")
-            horizontal.grid(row=1, column=0, sticky="ew")
-            lista.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-            lista.insert(tk.END, *nomes)
-        else:
-            ttk.Label(quadro, text="Nenhum NWC faltante.", style="Navis.Muted.TLabel").grid(row=0, column=0, sticky="w")
+        lista.insert(tk.END, *faltantes)
 
         grab_anterior = pai.grab_current()
-        publicando = False
+        respondido = False
 
-        def fechar(evento=None):
+        def responder(aceitou):
+            nonlocal respondido
+            if respondido:
+                return
+            respondido = True
             janela.destroy()
             if grab_anterior is not None and grab_anterior.winfo_exists():
                 grab_anterior.grab_set()
+            decisao.put_nowait(aceitou)
 
-        def aceitar(evento=None):
-            if not publicando:
-                fechar()
-                confirmar()
-            return "break"
-
-        def cancelar(evento=None):
-            if not publicando:
-                fechar()
-                finalizar()
-
-        def gerar_nwd(evento=None):
-            nonlocal publicando
-            if publicando:
-                return "break"
-
-            inicial = os.path.splitext(os.path.basename(caminho_modelo))[0] + '.nwd'
-            destino = filedialog.asksaveasfilename(
-                parent=janela, title="Salvar NWD", initialdir=os.path.dirname(caminho_modelo),
-                initialfile=inicial, defaultextension=".nwd", filetypes=[("Navisworks NWD", "*.nwd")],
-                confirmoverwrite=True,
-            )
-            if not destino:
-                return "break"
-            if os.path.splitext(destino)[1].lower() != '.nwd':
-                messagebox.showwarning("Gerar NWD", "Escolha um destino com extensão .nwd.", parent=janela)
-                return "break"
-
-            publicando = True
-            botao_nwd.configure(state="disabled", text="Salvando NWF e publicando NWD…")
-            botao_ok.configure(state="disabled")
-            fila = Queue()
-
-            def publicar():
-                nwf_salvo = None
-                try:
-                    nwf_salvo = sessao_navis.salvar_nwf(caminho_modelo)
-                    sessao_navis.publicar_nwd(nwf_salvo, destino)
-                except (OSError, RuntimeError, ValueError) as erro:
-                    fila.put((nwf_salvo, str(erro)))
-                else:
-                    fila.put((nwf_salvo, None))
-
-            def acompanhar():
-                nonlocal publicando
-                try:
-                    nwf_salvo, erro = fila.get_nowait()
-                except Empty:
-                    janela.after(150, acompanhar)
-                    return
-                publicando = False
-                botao_nwd.configure(state="normal", text="Gerar NWD")
-                botao_ok.configure(state="normal")
-                if erro is None:
-                    messagebox.showinfo("Gerar NWD", f"NWF salvo em\n{nwf_salvo}\n\nNWD salvo em\n{destino}", parent=janela)
-                elif nwf_salvo:
-                    messagebox.showerror("Gerar NWD", f"NWF salvo em\n{nwf_salvo}\n\nFalha ao publicar o NWD.\n{erro}", parent=janela)
-                else:
-                    messagebox.showerror("Gerar NWD", f"Falha ao salvar o NWF.\n{erro}", parent=janela)
-
-            threading.Thread(target=publicar, daemon=True).start()
-            janela.after(150, acompanhar)
-            return "break"
+        def ao_destruir(evento):
+            if evento.widget is janela and not respondido:
+                decisao.put_nowait(False)
 
         acoes = tk.Frame(quadro, bg=self.FUNDO)
-        acoes.grid(row=2, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        botao_ok = ttk.Button(acoes, text="OK", style="Navis.TButton", command=aceitar)
-        botao_ok.pack(side="right")
-        botao_nwd = ttk.Button(acoes, text="Gerar NWD", style="Navis.TButton", command=gerar_nwd)
-        botao_nwd.pack(side="right", padx=(0, 8))
-        janela.protocol("WM_DELETE_WINDOW", cancelar)
-        janela.bind("<Escape>", cancelar)
-        botao_ok.bind("<Return>", aceitar)
-        botao_nwd.bind("<Return>", gerar_nwd)
+        acoes.grid(row=3, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(acoes, text="OK", style="Navis.Primary.TButton", command=lambda: responder(True)).pack(side="right")
+        ttk.Button(acoes, text="Cancelar processo", style="Navis.TButton", command=lambda: responder(False)).pack(
+            side="right", padx=(0, 8)
+        )
+        janela.protocol("WM_DELETE_WINDOW", lambda: responder(False))
+        janela.bind("<Escape>", lambda evento: responder(False))
+        janela.bind("<Destroy>", ao_destruir)
         janela.grab_set()
-        botao_ok.focus_set()
+        janela.lift()
+        lista.focus_set()
+
+    def _mostrar_resultado_navis(self, pai, total, publicados, faltantes_por_area, erro, geral_atualizado, geral_publicado):
+        janela = tk.Toplevel(pai, bg=self.FUNDO)
+        janela.title("Resultado do Processo Navis")
+        janela.transient(pai)
+        quadro = tk.Frame(janela, bg=self.FUNDO, padx=16, pady=16)
+        quadro.pack(fill="both", expand=True)
+        quadro.columnconfigure(0, weight=1)
+        quadro.rowconfigure(1, weight=1)
+        ttk.Label(quadro, text=f"NWD de área publicados · {len(publicados)} de {total}", style="Navis.Section.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10)
+        )
+        texto = tk.Text(
+            quadro, width=68, height=15, wrap="char", bg=self.CAMPO, fg=self.TEXTO,
+            font=("Segoe UI", 10), relief="flat", padx=12, pady=10, borderwidth=0, highlightthickness=0
+        )
+        texto.grid(row=1, column=0, sticky="nsew")
+        barra = ttk.Scrollbar(quadro, orient="vertical", command=texto.yview, style="Navis.Vertical.TScrollbar")
+        barra.grid(row=1, column=1, sticky="ns")
+        texto.configure(yscrollcommand=barra.set)
+        texto.tag_configure("titulo", foreground=self.ACENTO, font=("Segoe UI", 10, "bold"))
+        for nome, destino in publicados:
+            texto.insert(tk.END, f"{nome}\n", "titulo")
+            texto.insert(tk.END, f"{destino}\n\n")
+        if geral_atualizado:
+            texto.insert(tk.END, "NWF geral atualizado\n", "titulo")
+            texto.insert(tk.END, f"{geral_atualizado}\n\n")
+        if geral_publicado:
+            texto.insert(tk.END, "NWD geral publicado\n", "titulo")
+            texto.insert(tk.END, f"{geral_publicado}\n\n")
+        if faltantes_por_area:
+            texto.insert(tk.END, "NWC faltantes\n", "titulo")
+            for nome, faltantes in faltantes_por_area:
+                texto.insert(tk.END, f"\n{nome}\n", "titulo")
+                texto.insert(tk.END, "\n".join(faltantes) + "\n")
+        if erro:
+            texto.insert(tk.END, "\nProcesso interrompido\n", "titulo")
+            texto.insert(tk.END, erro)
+        texto.configure(state="disabled")
+
+        ttk.Button(quadro, text="Fechar", style="Navis.TButton", command=janela.destroy).grid(
+            row=2, column=0, columnspan=2, sticky="e", pady=(12, 0)
+        )
+        janela.bind("<Escape>", lambda evento: janela.destroy())
 
     def _mostrar_quantidade(self):
         quantidade = self.sessao.get('quantidade_areas', 0)
@@ -539,6 +969,8 @@ class JanelaProcessoNavis(tk.Toplevel):
         linha.pack(fill="x", pady=(6, 0))
         caminho = self._caminho_nwf(area)
         caminho_exibido = tk.StringVar(master=linha, value=caminho or "Nenhum arquivo selecionado")
+        if area is None:
+            self.caminho_geral_exibido = caminho_exibido
         ttk.Button(
             linha, text=rotulo, style="Navis.TButton", command=lambda: self._mapear_nwf(caminho_exibido, area)
         ).pack(side="right")
@@ -554,20 +986,23 @@ class JanelaProcessoNavis(tk.Toplevel):
             return self.sessao.get('nwf_geral', '')
         return self.sessao.get('nwf_por_area', {}).get(area, '')
 
-    def _mapear_nwf(self, caminho_exibido, area):
-        atual = self._caminho_nwf(area)
-        titulo = "Selecionar NWF geral" if area is None else f"Selecionar NWF para {self._nome_area(area)}"
+    def _escolher_arquivo_nwf(self, pai, titulo, atual):
         caminho = filedialog.askopenfilename(
-            parent=self, title=titulo, filetypes=[("Navisworks NWF", "*.nwf")],
+            parent=pai, title=titulo, filetypes=[("Navisworks NWF", "*.nwf")],
             initialdir=os.path.dirname(atual) or None, initialfile=os.path.basename(atual) or None
         )
         if not caminho:
             return
         if os.path.splitext(caminho)[1].lower() != '.nwf':
-            messagebox.showwarning(titulo, "Selecione um arquivo com extensão .nwf.", parent=self)
+            messagebox.showwarning(titulo, "Selecione um arquivo com extensão .nwf.", parent=pai)
             return
+        return os.path.normpath(caminho)
 
-        caminho = os.path.normpath(caminho)
+    def _mapear_nwf(self, caminho_exibido, area):
+        titulo = "Selecionar NWF geral" if area is None else f"Selecionar NWF para {self._nome_area(area)}"
+        caminho = self._escolher_arquivo_nwf(self, titulo, self._caminho_nwf(area))
+        if not caminho:
+            return
         if area is None:
             self.sessao['nwf_geral'] = caminho
         else:
@@ -861,218 +1296,18 @@ class JanelaGerenciarSessoes(tk.Toplevel):
 
         return self.sessoes_exibidas[idx]
 
-    def _nome_arquivo_sessao(self, nome_sessao):
-        seguro = "".join(c if c.isalnum() or c in (" ", "-", "_") else "_" for c in nome_sessao).strip()
-        return f"atlas_sessao_{seguro or 'sessao'}.json"
-
-    def _normalizar_user_export_path(self, caminho):
-        if not isinstance(caminho, str):
-            return caminho
-
-        userprofile = os.path.normpath(os.environ.get("USERPROFILE", ""))
-        caminho_norm = os.path.normpath(caminho)
-        if userprofile and caminho_norm.lower() == userprofile.lower():
-            return "%USERPROFILE%"
-        if userprofile and caminho_norm.lower().startswith(userprofile.lower() + os.sep):
-            return "%USERPROFILE%" + caminho_norm[len(userprofile):]
-
-        return caminho
-
-    def _resolver_user_import_path(self, caminho):
-        if not isinstance(caminho, str):
-            return caminho
-
-        userprofile = os.path.normpath(os.environ.get("USERPROFILE", ""))
-        if not userprofile:
-            return caminho
-
-        caminho_norm = os.path.normpath(caminho)
-        if caminho_norm.upper() == "%USERPROFILE%":
-            return userprofile
-
-        marcador = "%USERPROFILE%" + os.sep
-        if caminho_norm.upper().startswith(marcador.upper()):
-            restante = caminho_norm[len("%USERPROFILE%"):].lstrip("\\/")
-            return os.path.join(userprofile, restante)
-
-        partes = caminho_norm.split(os.sep)
-        if len(partes) >= 3 and partes[0].lower().endswith(":") and partes[1].lower() == "users":
-            return os.path.join(userprofile, *partes[3:])
-
-        return caminho
-
-    def _normalizar_sessao_exportada(self, sessao):
-        sessao_exportada = copy.deepcopy(sessao)
-        for pasta in sessao_exportada.get("pastas", []):
-            pasta["caminho"] = self._normalizar_user_export_path(pasta.get("caminho"))
-            if pasta.get("pasta_saida"):
-                pasta["pasta_saida"] = self._normalizar_user_export_path(pasta.get("pasta_saida"))
-        for pastas in sessao_exportada.get("pastas_navis_por_area", {}).values():
-            pastas[:] = [self._normalizar_user_export_path(pasta) for pasta in pastas]
-        if "nwf_geral" in sessao_exportada:
-            sessao_exportada["nwf_geral"] = self._normalizar_user_export_path(sessao_exportada["nwf_geral"])
-        nwf_por_area = sessao_exportada.get("nwf_por_area", {})
-        for area, caminho in nwf_por_area.items():
-            nwf_por_area[area] = self._normalizar_user_export_path(caminho)
-        return sessao_exportada
-
-    def _validar_pastas_importadas(self, pastas):
-        if not isinstance(pastas, list):
-            raise ValueError("A sessão importada nao possui uma lista de pastas valida.")
-
-        pastas_validas = []
-        for idx, pasta in enumerate(pastas, start=1):
-            if not isinstance(pasta, dict):
-                raise ValueError(f"Pasta #{idx} inválida no arquivo importado.")
-
-            caminho = self._resolver_user_import_path(pasta.get("caminho"))
-            entrada = pasta.get("entrada")
-            saida = pasta.get("saida")
-            if not caminho or not entrada or not saida:
-                raise ValueError(f"Pasta #{idx} esta sem caminho, entrada ou saida.")
-
-            pasta_validada = {
-                "caminho": caminho,
-                "entrada": entrada,
-                "saida": saida
-            }
-            if pasta.get("pasta_saida"):
-                pasta_validada["pasta_saida"] = self._resolver_user_import_path(pasta["pasta_saida"])
-
-            pastas_validas.append(pasta_validada)
-
-        return pastas_validas
-
-    def _validar_pastas_navis_importadas(self, mapeamento):
-        if not isinstance(mapeamento, dict):
-            raise ValueError("O mapeamento Navis deve agrupar as pastas por área.")
-
-        validado = {}
-        for area, pastas in mapeamento.items():
-            if not area.isascii() or not area.isdecimal() or area.startswith("0"):
-                raise ValueError(f"Área inválida no mapeamento Navis: {area}.")
-            if not isinstance(pastas, list) or any(not isinstance(pasta, str) or not pasta.strip() for pasta in pastas):
-                raise ValueError(f"A Área {area} deve conter uma lista de caminhos de pasta.")
-            validado[area] = [self._resolver_user_import_path(pasta) for pasta in pastas]
-        return validado
-
-    def _validar_nwf_importado(self, caminho):
-        if not isinstance(caminho, str) or os.path.splitext(caminho)[1].lower() != '.nwf':
-            raise ValueError("O mapeamento NWF deve apontar para um arquivo com extensão .nwf.")
-        return self._resolver_user_import_path(caminho)
-
     def _exportar_sessao(self):
         nome_sessao = self._obter_sessao_selecionada("exportar")
-        if not nome_sessao:
-            return
-
-        destino = filedialog.asksaveasfilename(
-            parent=self,
-            title="Exportar sessao do ATLAS",
-            defaultextension=".json",
-            filetypes=[("Sessao ATLAS", "*.json"), ("Todos os arquivos", "*.*")],
-            initialfile=self._nome_arquivo_sessao(nome_sessao)
-        )
-        if not destino:
-            return
-
-        dados = {
-            "atlas_session_export": 1,
-            "nome_sessao": nome_sessao,
-            "exportado_em": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
-            "sessao": self._normalizar_sessao_exportada(self.config['sessoes'][nome_sessao])
-        }
-
-        try:
-            with open(destino, "w", encoding="utf-8") as f:
-                json.dump(dados, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            messagebox.showerror("Erro", f"Nao foi possivel exportar a sessao:\n{e}")
-            return
-
-        messagebox.showinfo("Sucesso", f"Sessao '{nome_sessao}' exportada com sucesso!")
+        if nome_sessao:
+            TransferenciaSessoes(self, self.config).exportar(nome_sessao)
 
     def _importar_sessao(self):
-        origem = filedialog.askopenfilename(
-            parent=self,
-            title="Importar sessao do ATLAS",
-            filetypes=[("Sessao ATLAS", "*.json"), ("Todos os arquivos", "*.*")]
-        )
-        if not origem:
-            return
-
-        try:
-            with open(origem, "r", encoding="utf-8") as f:
-                dados = json.load(f)
-
-            if dados.get("atlas_session_export") == 1:
-                nome_sessao = str(dados.get("nome_sessao") or "Sessao importada").strip()
-                sessao = dados.get("sessao", {})
-            elif "sessoes" in dados:
-                nome_sessao = str(dados.get("sessao_ativa") or next(iter(dados["sessoes"]))).strip()
-                sessao = dados["sessoes"][nome_sessao]
-            else:
-                raise ValueError("Arquivo nao parece ser uma sessao exportada pelo ATLAS.")
-
-            pastas = self._validar_pastas_importadas(sessao.get("pastas", []))
-            quantidade_areas = sessao.get("quantidade_areas")
-            if "quantidade_areas" in sessao and (type(quantidade_areas) is not int or quantidade_areas < 0):
-                raise ValueError("A quantidade de áreas deve ser um inteiro maior ou igual a zero.")
-            pastas_navis = self._validar_pastas_navis_importadas(sessao.get("pastas_navis_por_area", {}))
-            nomes_areas = sessao.get("nomes_areas_navis", {})
-            if not isinstance(nomes_areas, dict) or any(
-                not isinstance(nome, str) or not nome.strip() for nome in nomes_areas.values()
-            ):
-                raise ValueError("Os nomes das áreas Navis devem ser textos preenchidos.")
-            nwf_por_area = sessao.get("nwf_por_area", {})
-            if not isinstance(nwf_por_area, dict):
-                raise ValueError("O mapeamento NWF de área deve agrupar os arquivos por área.")
-            nwf_por_area = {area: self._validar_nwf_importado(caminho) for area, caminho in nwf_por_area.items()}
-            nwf_geral = self._validar_nwf_importado(sessao["nwf_geral"]) if "nwf_geral" in sessao else None
-            if not nome_sessao:
-                nome_sessao = "Sessao importada"
-
-            nome_final = nome_sessao
-            if nome_final in self.config['sessoes']:
-                substituir = messagebox.askyesno(
-                    "Sessao existente",
-                    f"Ja existe uma sessao chamada '{nome_final}'.\n\nDeseja substituir?"
-                )
-                if not substituir:
-                    base = nome_final
-                    contador = 2
-                    while nome_final in self.config['sessoes']:
-                        nome_final = f"{base} ({contador})"
-                        contador += 1
-
-            sessao_importada = {
-                "data_criacao": sessao.get("data_criacao", datetime.now().strftime("%d/%m/%Y %H:%M:%S")),
-                "ultima_modificacao": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
-                "pastas": pastas
-            }
-            if quantidade_areas is not None:
-                sessao_importada["quantidade_areas"] = quantidade_areas
-            if pastas_navis:
-                sessao_importada["pastas_navis_por_area"] = pastas_navis
-            if nomes_areas:
-                sessao_importada["nomes_areas_navis"] = nomes_areas
-            if nwf_por_area:
-                sessao_importada["nwf_por_area"] = nwf_por_area
-            if nwf_geral:
-                sessao_importada["nwf_geral"] = nwf_geral
-            self.config['sessoes'][nome_final] = sessao_importada
-            self.config['sessao_ativa'] = nome_final
+        nome_sessao = TransferenciaSessoes(self, self.config).importar()
+        if nome_sessao:
             self.sessao_modificada = True
-            salvar_config(self.config)
-            self.parent_app.sessao_atual = nome_final
+            self.parent_app.sessao_atual = nome_sessao
             self.parent_app.carregar_sessao_ativa()
             self._atualizar_lista()
-
-        except Exception as e:
-            messagebox.showerror("Erro", f"Nao foi possivel importar a sessao:\n{e}")
-            return
-
-        messagebox.showinfo("Sucesso", f"Sessao importada como '{nome_final}'.")
 
     def _nova_sessao(self):
         nome = simpledialog.askstring("Nova Sessão", "Nome da nova sessão:", parent=self)

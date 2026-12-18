@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -25,7 +26,7 @@ internal static class NavisworksBridge
 
         try
         {
-            OpenModels(args[1], args[2]);
+            OpenModels(args[1], args[2], Path.Combine(Path.GetDirectoryName(automationDll), "Roamer.exe"));
             return 0;
         }
         catch (Exception error)
@@ -43,12 +44,16 @@ internal static class NavisworksBridge
 
     // Resolve a DLL da Autodesk depois de registrar o local da instalação.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void OpenModels(string pluginPath, string outputPath)
+    private static void OpenModels(string pluginPath, string outputPath, string executable)
     {
         using (var navisworks = new NavisworksApplication())
         {
             navisworks.Visible = true;
-            bool pluginLoaded = false;
+            navisworks.AddPluginAssembly(pluginPath);
+            if (navisworks.ExecuteAddInPlugin("AtlasVerifyNavisworks.ATLS", executable) != 0)
+                throw new InvalidOperationException("A instância aberta não corresponde ao Navisworks selecionado.");
+
+            bool modelOpened = false;
             string line;
             while ((line = Console.ReadLine()) != null)
             {
@@ -58,22 +63,27 @@ internal static class NavisworksBridge
                     if (command.Length == 2 && command[0] == "OPEN")
                     {
                         navisworks.OpenFile(command[1]);
-                        if (!pluginLoaded)
+                        if (!modelOpened)
                         {
                             navisworks.StayOpen();
-                            navisworks.AddPluginAssembly(pluginPath);
-                            pluginLoaded = true;
+                            modelOpened = true;
                         }
 
                         if (navisworks.ExecuteAddInPlugin("AtlasSelectionTree.ATLS", outputPath) != 0)
                             throw new InvalidOperationException("Não foi possível ler a Selection Tree do modelo.");
                     }
-                    else if (command.Length == 2 && command[0] == "SAVE_NWF" && pluginLoaded)
+                    else if (command.Length == 2 && command[0] == "SAVE_NWF" && modelOpened)
                     {
                         if (navisworks.ExecuteAddInPlugin("AtlasSaveNwf.ATLS", command[1]) != 0)
                             throw new InvalidOperationException("Não foi possível salvar o NWF.");
                     }
-                    else if (command.Length == 3 && command[0] == "PUBLISH" && pluginLoaded)
+                    else if (command.Length == 2 && command[0] == "UPDATE_GENERAL" && modelOpened)
+                    {
+                        navisworks.OpenFile(command[1]);
+                        if (navisworks.ExecuteAddInPlugin("AtlasSaveGeneralNwf.ATLS", command[1]) != 0)
+                            throw new InvalidOperationException("Não foi possível salvar o NWF geral.");
+                    }
+                    else if (command.Length == 3 && command[0] == "PUBLISH" && modelOpened)
                     {
                         if (navisworks.ExecuteAddInPlugin("AtlasPublishNwd.ATLS", command[1], command[2]) != 0)
                             throw new InvalidOperationException("Não foi possível publicar o NWD.");
