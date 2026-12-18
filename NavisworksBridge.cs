@@ -77,9 +77,17 @@ internal static class NavisworksBridge
                         if (navisworks.ExecuteAddInPlugin("AtlasSaveNwf.ATLS", command[1]) != 0)
                             throw new InvalidOperationException("Não foi possível salvar o NWF.");
                     }
-                    else if (command.Length == 2 && command[0] == "UPDATE_GENERAL" && modelOpened)
+                    else if (command.Length == 2 && command[0] == "OPEN_GENERAL" && modelOpened)
                     {
                         navisworks.OpenFile(command[1]);
+                    }
+                    else if (command.Length == 2 && command[0] == "HIDE_IMPORT_SYMBOLS" && modelOpened)
+                    {
+                        if (navisworks.ExecuteAddInPlugin("AtlasHideImportSymbols.ATLS", command[1]) != 0)
+                            throw new InvalidOperationException("Não foi possível ocultar os símbolos de importação DWG.");
+                    }
+                    else if (command.Length == 2 && command[0] == "SAVE_GENERAL" && modelOpened)
+                    {
                         if (navisworks.ExecuteAddInPlugin("AtlasSaveGeneralNwf.ATLS", command[1]) != 0)
                             throw new InvalidOperationException("Não foi possível salvar o NWF geral.");
                     }

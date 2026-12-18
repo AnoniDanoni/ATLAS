@@ -160,6 +160,10 @@ class SessaoNavisworks:
             temporario.replace(destino)
 
     def atualizar_nwf_geral(self, caminho):
+        modelo = self.abrir_nwf_geral(caminho)
+        return self.salvar_nwf_geral(modelo)
+
+    def abrir_nwf_geral(self, caminho):
         modelo = Path(caminho).absolute()
         if modelo.suffix.lower() != '.nwf':
             raise ValueError('O modelo geral precisa ter extensão .nwf.')
@@ -167,8 +171,18 @@ class SessaoNavisworks:
             raise FileNotFoundError(f'NWF geral não encontrado:\n{modelo}')
 
         # Ao abrir o NWF, o Navisworks recarrega as referências modificadas.
-        self._enviar_comando('UPDATE_GENERAL', modelo)
+        self._enviar_comando('OPEN_GENERAL', modelo)
         return str(modelo)
+
+    def salvar_nwf_geral(self, caminho):
+        modelo = Path(caminho).absolute()
+        if modelo.suffix.lower() != '.nwf':
+            raise ValueError('O modelo geral precisa ter extensão .nwf.')
+        self._enviar_comando('SAVE_GENERAL', modelo)
+        return str(modelo)
+
+    def ocultar_simbolos_importacao_dwg(self, caminho):
+        self._enviar_comando('HIDE_IMPORT_SYMBOLS', Path(caminho).absolute())
 
     def _enviar_comando(self, comando, *caminhos):
         if self._processo is None:

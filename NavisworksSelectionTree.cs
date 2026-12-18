@@ -72,15 +72,32 @@ public sealed class NavisworksSaveNwf : AddInPlugin
             throw new ArgumentException("Informe o NWF ativo para salvar.");
 
         var document = NavisworksActiveNwf.Require(parameters[0]);
+        NavisworksHideImportSymbols.HideDwg(document);
+        document.SaveFile(document.CurrentFileName);
+        return 0;
+    }
+}
+
+[Plugin("AtlasHideImportSymbols", "ATLS")]
+public sealed class NavisworksHideImportSymbols : AddInPlugin
+{
+    public override int Execute(params string[] parameters)
+    {
+        if (parameters.Length != 1 || !string.Equals(Path.GetExtension(parameters[0]), ".nwf", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Informe o NWF ativo para ocultar os símbolos de importação.");
+
+        HideDwg(NavisworksActiveNwf.Require(parameters[0]));
+        return 0;
+    }
+
+    internal static void HideDwg(Document document)
+    {
         var symbols = document.Models.RootItems
             .SelectMany(root => root.DescendantsAndSelf)
             .Where(item => !item.IsHidden && IsImportSymbol(item) && item.Children.Any(IsDwg))
             .ToList();
         if (symbols.Count > 0)
             document.Models.SetHidden(symbols, true);
-
-        document.SaveFile(document.CurrentFileName);
-        return 0;
     }
 
     private static bool IsImportSymbol(ModelItem item)

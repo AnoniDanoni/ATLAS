@@ -1227,6 +1227,7 @@ class MonitorApp(tk.Tk):
         self.tela_principal = tk.Frame(self, bg=self.bg_principal)
         self.tela_principal.pack(fill="both", expand=True)
         self.tela_relatorio = None
+        self.tela_navis = None
 
         header_frame = tk.Frame(self.tela_principal, bg=self.bg_secundario, height=60)
         header_frame.pack(fill="x", pady=(0, 10))
@@ -1309,7 +1310,22 @@ class MonitorApp(tk.Tk):
         JanelaGerenciarPastas(self, self.config, self.bg_principal, self.bg_secundario, self.fg_texto, self.fg_texto_secundario)
 
     def _abrir_processo_navis(self):
-        JanelaProcessoNavis(self, self.config, self.sessao_atual)
+        if self.tela_navis is None:
+            self.geometria_principal = self.geometry()
+            self.tela_principal.pack_forget()
+            largura = self.winfo_screenwidth()
+            altura = self.winfo_screenheight()
+            self.attributes("-fullscreen", False)
+            self.state("normal")
+            self.resizable(False, False)
+            self.minsize(min(850, largura - 40), min(510, altura - 80))
+            self.geometry(f"{min(940, largura - 40)}x{min(600, altura - 80)}")
+        else:
+            self.tela_navis.destroy()
+        self.tela_navis = JanelaProcessoNavis(
+            self, self.config, self.sessao_atual, on_voltar=self._voltar_tela_principal
+        )
+        self.tela_navis.pack(fill="both", expand=True)
 
     def _abrir_relatorio(self):
         """Mostra o relatório dentro da janela principal"""
@@ -1339,14 +1355,20 @@ class MonitorApp(tk.Tk):
         self.tela_relatorio.pack(fill="both", expand=True)
 
     def _voltar_tela_principal(self):
-        """Volta do relatório para a tela principal"""
-        self.config = carregar_config()
+        """Volta para a tela principal do ATLAS."""
+        geometria = "500x270"
+        if self.tela_navis is not None:
+            self.tela_navis.destroy()
+            self.tela_navis = None
+            geometria = self.geometria_principal
+            self.state("normal")
         if self.tela_relatorio:
+            self.config = carregar_config()
             self.tela_relatorio.destroy()
             self.tela_relatorio = None
         self.tela_principal.pack(fill="both", expand=True)
         self.minsize(500, 270)
-        self.geometry("500x270")
+        self.geometry(geometria)
         self.resizable(False, False)
 
     def log_console(self, msg: str):

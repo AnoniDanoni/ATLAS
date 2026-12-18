@@ -238,7 +238,7 @@ class TransferenciaSessoes:
         return nome_final
 
 
-class JanelaProcessoNavis(tk.Toplevel):
+class JanelaProcessoNavis(tk.Frame):
     FUNDO = "#121722"
     SUPERFICIE = "#1C2534"
     CAMPO = "#141B28"
@@ -247,11 +247,9 @@ class JanelaProcessoNavis(tk.Toplevel):
     TEXTO_SECUNDARIO = "#B4C1D5"
     ACENTO = "#ABC7FF"
 
-    def __init__(self, parent, config, nome_sessao):
-        super().__init__(parent)
-        self.title("Processo Navis")
-        self.transient(parent)
-        self.configure(bg=self.FUNDO)
+    def __init__(self, parent, config, nome_sessao, on_voltar):
+        super().__init__(parent, bg=self.FUNDO)
+        self.on_voltar = on_voltar
         self.config_atlas = config
         self.nome_sessao = nome_sessao
         self.sessao = config['sessoes'][nome_sessao]
@@ -259,7 +257,7 @@ class JanelaProcessoNavis(tk.Toplevel):
         self.instalacao_navis_selecionada = None
         self._configurar_estilos()
 
-        conteudo = tk.Frame(self, bg=self.FUNDO, padx=24, pady=22)
+        conteudo = tk.Frame(self, bg=self.FUNDO, padx=18, pady=16)
         conteudo.pack(fill="both", expand=True)
         self._criar_cabecalho(conteudo, nome_sessao)
         self._criar_seletor_nwf(conteudo)
@@ -287,23 +285,15 @@ class JanelaProcessoNavis(tk.Toplevel):
         self._mostrar_quantidade()
         self._montar_areas()
 
-        largura = self.winfo_screenwidth()
-        altura = self.winfo_screenheight()
-        self.geometry(f"{min(1080, largura - 40)}x{min(720, altura - 80)}")
-        self.minsize(min(900, largura - 40), min(540, altura - 80))
-        self.bind("<Escape>", lambda evento: self.destroy())
-        self.grab_set()
-
     def _exportar_set(self):
-        TransferenciaSessoes(self, self.config_atlas).exportar(self.nome_sessao)
+        TransferenciaSessoes(self.winfo_toplevel(), self.config_atlas).exportar(self.nome_sessao)
 
     def _importar_set(self):
-        nome_sessao = TransferenciaSessoes(self, self.config_atlas).importar()
+        nome_sessao = TransferenciaSessoes(self.winfo_toplevel(), self.config_atlas).importar()
         if nome_sessao:
             app = self.master
             app.sessao_atual = nome_sessao
             app.carregar_sessao_ativa()
-            self.destroy()
             app._abrir_processo_navis()
 
     def _configurar_estilos(self):
@@ -357,6 +347,9 @@ class JanelaProcessoNavis(tk.Toplevel):
         conteudo = tk.Frame(cabecalho, bg="#192235", padx=18, pady=14)
         conteudo.pack(fill="x")
 
+        self.botao_voltar = ttk.Button(conteudo, text="← Voltar", style="Navis.TButton", command=self.on_voltar)
+        self.botao_voltar.pack(side="left", padx=(0, 16))
+
         acoes = tk.Frame(conteudo, bg="#192235")
         acoes.pack(side="right", padx=(16, 0))
         self.botao_abrir_navis = ttk.Button(
@@ -404,9 +397,9 @@ class JanelaProcessoNavis(tk.Toplevel):
 
         janela = tk.Toplevel(self, bg=self.FUNDO)
         janela.title(titulo)
-        janela.transient(self)
+        janela.transient(self.winfo_toplevel())
         largura = min(690, self.winfo_screenwidth() - 48)
-        altura = min(382 + 102 * len(mapeados), 720, self.winfo_screenheight() - 90)
+        altura = min(440 + 102 * len(mapeados), 780, self.winfo_screenheight() - 90)
         janela.geometry(f"{largura}x{altura}")
         janela.minsize(min(430, largura), min(435, altura))
 
@@ -492,9 +485,25 @@ class JanelaProcessoNavis(tk.Toplevel):
             side="left", fill="x", expand=True, padx=(0, 8)
         )
 
+        modo_geral = tk.StringVar(janela, value="automatico")
+        linha_modo = tk.Frame(geral, bg=self.SUPERFICIE)
+        linha_modo.pack(fill="x", pady=(8, 0))
+        ttk.Label(linha_modo, text="Publicação do geral", style="Navis.CardMuted.TLabel").pack(side="left", padx=(0, 8))
+        botoes_modo = {}
+
+        def selecionar_modo(modo):
+            modo_geral.set(modo)
+            for valor, botao in botoes_modo.items():
+                botao.configure(style="Navis.Primary.TButton" if valor == modo else "Navis.TButton")
+
+        for valor, rotulo in (("manual", "Manual"), ("automatico", "Automático")):
+            botao = ttk.Button(linha_modo, text=rotulo, command=lambda modo=valor: selecionar_modo(modo))
+            botao.pack(side="left", padx=(0, 6))
+            botoes_modo[valor] = botao
+        selecionar_modo(modo_geral.get())
+
         def fechar(evento=None):
             janela.destroy()
-            self.grab_set()
 
         def abrir_selecionados():
             selecionados = [(area, caminho, destino.get()) for (area, caminho), marcada, destino in opcoes if marcada.get()]
@@ -534,8 +543,9 @@ class JanelaProcessoNavis(tk.Toplevel):
             self.instalacao_navis_selecionada = instalacao
             self.areas_habilitadas = {area for area, _, _ in selecionados}
             self._mostrar_modelo_abertura()
+            modo = modo_geral.get()
             fechar()
-            self._abrir_nwfs_habilitados(selecionados, instalacao, arquivos_gerais)
+            self._abrir_nwfs_habilitados(selecionados, instalacao, arquivos_gerais, modo)
 
         acoes = tk.Frame(quadro, bg=self.FUNDO)
         acoes.pack(fill="x", pady=(14, 0))
@@ -611,13 +621,14 @@ class JanelaProcessoNavis(tk.Toplevel):
                 return
             destino.set(os.path.normpath(caminho))
 
-    def _abrir_nwfs_habilitados(self, selecionados, instalacao, arquivos_gerais=None):
+    def _abrir_nwfs_habilitados(self, selecionados, instalacao, arquivos_gerais=None, modo_geral="automatico"):
         pastas_por_area = self.sessao.get('pastas_navis_por_area', {})
         mapeamentos = [
             (self._nome_area(area), caminho, tuple(pastas_por_area.get(area, ())), destino)
             for area, caminho, destino in selecionados
         ]
         titulo = "Abrir no Navisworks"
+        self.botao_voltar.configure(state="disabled")
         self.botao_importar_set.configure(state="disabled")
         self.botao_abrir_navis.configure(state="disabled", text=f"Iniciando {instalacao.nome}…")
         atlas = self.master
@@ -639,6 +650,7 @@ class JanelaProcessoNavis(tk.Toplevel):
                     fila.put(("aberto", None))
                     if faltantes:
                         faltantes_por_area.append((nome, faltantes))
+                    if faltantes and modo_geral != "manual":
                         etapa = "Revisar NWC faltantes"
                         decisao = Queue(maxsize=1)
                         fila.put(("progresso", f"Aguardando revisão da área {indice} de {total}…"))
@@ -656,9 +668,25 @@ class JanelaProcessoNavis(tk.Toplevel):
                 else:
                     if arquivos_gerais:
                         nwf_geral, nwd_geral = arquivos_gerais
-                        nome, etapa = "Modelo geral", "Atualizar referências e salvar NWF"
+                        nome, etapa = "Modelo geral", "Abrir NWF geral"
                         fila.put(("progresso", "Atualizando NWF geral…"))
-                        geral_atualizado = sessao_navis.atualizar_nwf_geral(nwf_geral)
+                        if modo_geral == "manual":
+                            modelo_geral = sessao_navis.abrir_nwf_geral(nwf_geral)
+                            etapa = "Ocultar símbolos de importação DWG"
+                            fila.put(("progresso", "Ocultando símbolos de importação DWG…"))
+                            sessao_navis.ocultar_simbolos_importacao_dwg(modelo_geral)
+                            etapa = "Revisar NWF geral"
+                            decisao = Queue(maxsize=1)
+                            fila.put(("progresso", "Aguardando revisão do NWF geral…"))
+                            fila.put(("revisar_geral", decisao))
+                            if not decisao.get():
+                                erro = "Modelo geral · publicação cancelada durante a revisão."
+                                return
+                            etapa = "Salvar NWF geral"
+                            geral_atualizado = sessao_navis.salvar_nwf_geral(modelo_geral)
+                        else:
+                            etapa = "Atualizar referências e salvar NWF"
+                            geral_atualizado = sessao_navis.atualizar_nwf_geral(nwf_geral)
                         etapa = "Publicar NWD geral"
                         fila.put(("progresso", "Publicando NWD geral…"))
                         sessao_navis.publicar_nwd(geral_atualizado, nwd_geral)
@@ -685,11 +713,14 @@ class JanelaProcessoNavis(tk.Toplevel):
                     atlas.event_generate("<<oi>>", when="tail")
                 elif tipo == "revisar":
                     self._confirmar_nwcs_faltantes(atlas.grab_current() or atlas, *dados)
+                elif tipo == "revisar_geral":
+                    self._confirmar_modelo_geral(atlas.grab_current() or atlas, dados)
                 elif tipo == "progresso":
                     if self.winfo_exists():
                         self.botao_abrir_navis.configure(text=dados)
                 else:
                     if self.winfo_exists():
+                        self.botao_voltar.configure(state="normal")
                         self.botao_importar_set.configure(state="normal")
                         self.botao_abrir_navis.configure(state="normal", text=titulo)
                     self._mostrar_resultado_navis(atlas.grab_current() or atlas, total, *dados)
@@ -697,6 +728,46 @@ class JanelaProcessoNavis(tk.Toplevel):
 
         threading.Thread(target=processar, daemon=True).start()
         atlas.after(150, acompanhar)
+
+    def _confirmar_modelo_geral(self, pai, decisao):
+        janela = tk.Toplevel(pai, bg=self.FUNDO)
+        janela.title("Revisão do modelo geral")
+        janela.transient(pai)
+        janela.attributes("-topmost", True)
+        quadro = tk.Frame(janela, bg=self.FUNDO, padx=16, pady=16)
+        quadro.pack(fill="both", expand=True)
+        ttk.Label(quadro, text="Modelo geral aberto", style="Navis.Section.TLabel").pack(anchor="w")
+        ttk.Label(quadro, text="Revise o modelo no Navisworks. Pressione OK quando desejar salvar o NWF e publicar o NWD geral.",
+                  wraplength=340, justify="left", style="Navis.Muted.TLabel").pack(anchor="w", pady=(8, 12))
+
+        grab_anterior = pai.grab_current()
+        respondido = False
+
+        def responder(aceitou):
+            nonlocal respondido
+            if respondido:
+                return
+            respondido = True
+            janela.destroy()
+            if grab_anterior is not None and grab_anterior.winfo_exists():
+                grab_anterior.grab_set()
+            decisao.put_nowait(aceitou)
+
+        def ao_destruir(evento):
+            if evento.widget is janela and not respondido:
+                decisao.put_nowait(False)
+
+        acoes = tk.Frame(quadro, bg=self.FUNDO)
+        acoes.pack(fill="x")
+        ttk.Button(acoes, text="OK", style="Navis.Primary.TButton", command=lambda: responder(True)).pack(side="right")
+        ttk.Button(acoes, text="Cancelar processo", style="Navis.TButton", command=lambda: responder(False)).pack(side="right", padx=(0, 8))
+        janela.protocol("WM_DELETE_WINDOW", lambda: responder(False))
+        janela.bind("<Escape>", lambda evento: responder(False))
+        janela.bind("<Destroy>", ao_destruir)
+        janela.update_idletasks()
+        janela.geometry(f"+{max(0, janela.winfo_screenwidth() - janela.winfo_reqwidth() - 24)}+80")
+        janela.grab_set()
+        janela.lift()
 
     def _confirmar_nwcs_faltantes(self, pai, nome, faltantes, decisao):
         janela = tk.Toplevel(pai, bg=self.FUNDO)
@@ -804,10 +875,9 @@ class JanelaProcessoNavis(tk.Toplevel):
 
     def _informar_areas(self):
         quantidade = simpledialog.askinteger(
-            "Áreas", "Quantas áreas esta sessão possui?", parent=self,
+            "Áreas", "Quantas áreas esta sessão possui?", parent=self.winfo_toplevel(),
             initialvalue=self.sessao.get('quantidade_areas'), minvalue=0
         )
-        self.grab_set()
         if quantidade is None or quantidade == self.sessao.get('quantidade_areas'):
             return
 
@@ -1017,8 +1087,7 @@ class JanelaProcessoNavis(tk.Toplevel):
 
     def _renomear_area(self, area, titulo):
         nome_atual = self._nome_area(area)
-        nome = simpledialog.askstring("Renomear área", "Nome da área", initialvalue=nome_atual, parent=self)
-        self.grab_set()
+        nome = simpledialog.askstring("Renomear área", "Nome da área", initialvalue=nome_atual, parent=self.winfo_toplevel())
         if nome is None:
             return
 
